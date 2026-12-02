@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- `pin-project-lite` moves from 0.2.17 to 0.2.19. crates.io yanked every release from 0.2.15 to 0.2.18, and cargo-deny refuses a yanked crate in the lock.
 - `curve25519-dalek` 5.0.0 moves to 5.1.0 for RUSTSEC-2026-0620 (wrong scalar multiplication on the AVX-512 backend). The 4.1.3 copy pulled by WhatsApp Web's `wa-rs-libsignal` has no patched 4.x release; in 4.x the AVX-512 backend is compiled in only by a nightly compiler, and RantaiClaw builds with stable, so the advisory is waived in `deny.toml` and `sec-audit.yml` with a review date of 2026-12-31.
 
 ### Fixed
