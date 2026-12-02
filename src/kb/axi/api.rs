@@ -39,6 +39,7 @@ use tower_http::timeout::TimeoutLayer;
 use crate::gateway::AppState;
 use crate::kb::chunk::{smart_chunk_document, SmartChunkOptions};
 use crate::kb::embed::{self, EmbeddingProvider};
+use crate::kb::error::is_auth_rejection_status;
 use crate::kb::file::{detect_file_type, process_file, ProcessingOptions};
 use crate::kb::intelligence::extract::llm::CombinedLlmExtractor;
 use crate::kb::intelligence::types::{Entity, Relation};
@@ -208,7 +209,7 @@ async fn ensure_kb_ctx(state: &crate::gateway::AppState) -> Result<Arc<KbContext
     if !enabled {
         return Err(ApiError::service_unavailable(
             "kb_disabled",
-            "The Knowledge Base is turned off. Activate it in Configuration →              Knowledge Base."
+            "The Knowledge Base is turned off. Activate it in Configuration → Knowledge Base."
                 .into(),
         ));
     }
@@ -248,6 +249,48 @@ async fn ensure_kb_ctx(state: &crate::gateway::AppState) -> Result<Arc<KbContext
 /// current config (used after a `PUT /api/v1/config/knowledge` key change).
 pub async fn clear_kb_ctx() {
     *KB_CTX.lock().await = None;
+}
+
+/// The ids from `candidates` that name a group the store still holds, order
+/// preserved. `GET /api/v1/personality` answers `always_on_kbs` through this,
+/// so an id whose group was deleted before the delete door cleaned the persona
+/// (or whose cleanup failed) is not echoed back: a client that loads the
+/// persona — the console — would send it as `groups` on every chat search and
+/// lose all KB context to the `ensure_group_exists` door check.
+///
+/// The persona file is NOT rewritten here — a read must not write; the next
+/// persona save or group delete cleans the file.
+///
+/// When the KB cannot answer — turned off, unconfigured, or the store fails
+/// mid-check — the candidates come back unchanged: the personality read must
+/// not fail or lose stored ids because the KB is down, and the door checks
+/// keep their usual answers for whatever the client sends anyway.
+pub(crate) async fn filter_existing_group_ids(
+    state: &crate::gateway::AppState,
+    candidates: &[String],
+) -> Vec<String> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let Ok(ctx) = ensure_kb_ctx(state).await else {
+        return candidates.to_vec();
+    };
+    let mut kept = Vec::with_capacity(candidates.len());
+    for id in candidates {
+        match ctx.store.get_group(id).await {
+            Ok(Some(_)) => kept.push(id.clone()),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    target: "kb::api",
+                    %error,
+                    "persona always_on_kbs existence check failed; answering unfiltered"
+                );
+                return candidates.to_vec();
+            }
+        }
+    }
+    kept
 }
 
 async fn build_ctx(
@@ -331,6 +374,19 @@ struct ApiError {
 }
 
 impl ApiError {
+    /// 502 for an upstream that refused the credential it was sent. The body
+    /// has the same shape as the `provider_auth_failed` answer of the agent
+    /// chat route: an error code and a detail, with no list field.
+    fn provider_auth_failed(detail: &str) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            body: ErrorBody {
+                error: crate::providers::PROVIDER_AUTH_FAILED.into(),
+                detail: Some(detail.into()),
+            },
+        }
+    }
+
     fn service_unavailable(code: &str, detail: String) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -360,19 +416,43 @@ impl ApiError {
             },
         }
     }
+
+    /// 500 for a failure the caller cannot fix. The detail names what did fail,
+    /// so an operator reading the body or the logs knows which side to look at.
+    fn internal(detail: String) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            body: ErrorBody {
+                error: "internal_error".into(),
+                detail: Some(detail),
+            },
+        }
+    }
 }
 
 impl From<ApiError> for (StatusCode, Json<ErrorBody>) {
+    /// Every KB error body passes through here, so the detail is scrubbed here
+    /// once. The details come from config and upstream error text, and those
+    /// can carry an endpoint URL with userinfo or a query string.
     fn from(err: ApiError) -> Self {
-        (err.status, Json(err.body))
+        let mut body = err.body;
+        body.detail = body
+            .detail
+            .map(|detail| crate::logging::redact_urls(&detail));
+        (err.status, Json(body))
     }
 }
 
 impl From<KbError> for ApiError {
     /// Map kb errors to HTTP status codes. NotFound → 404, Config /
-    /// UnsupportedFileType → 400, embedding/chat upstream → 502, anything
-    /// else → 500. Detail surfaces the error's `Display` rendering; we never
-    /// log raw API keys because KbError variants don't carry them.
+    /// UnsupportedFileType → 400, a document the extractor cannot read → 422,
+    /// a vector size that disagrees with the store → 409, embedding / chat /
+    /// extractor upstream and a transport failure to one of them → 502,
+    /// anything else → 500 (a length mismatch is an
+    /// internal invariant, not something the caller can fix). Detail surfaces
+    /// the error's `Display` rendering, except for upstream errors, which name
+    /// only the upstream; we never log raw API keys because KbError variants
+    /// don't carry them.
     fn from(err: KbError) -> Self {
         match err {
             KbError::NotFound(msg) => Self {
@@ -396,6 +476,39 @@ impl From<KbError> for ApiError {
                     detail: Some(msg),
                 },
             },
+            e @ KbError::Extraction { .. } => Self {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                body: ErrorBody {
+                    error: "unprocessable_document".into(),
+                    detail: Some(format!("{e}")),
+                },
+            },
+            KbError::ExtractorUnavailable { extractor, message } => {
+                // The upstream's own words stay in the log: they can carry a
+                // response body the caller has no use for.
+                tracing::warn!(target: "kb::api", %extractor, "extractor upstream failed: {message}");
+                Self {
+                    status: StatusCode::BAD_GATEWAY,
+                    body: ErrorBody {
+                        error: "extractor_unavailable".into(),
+                        detail: Some(format!(
+                            "the {extractor} upstream is unreachable or returned an error"
+                        )),
+                    },
+                }
+            }
+            KbError::DimensionMismatch { expected, got, .. } => Self {
+                status: StatusCode::CONFLICT,
+                body: ErrorBody {
+                    error: "dimension_mismatch".into(),
+                    detail: Some(format!(
+                        "embedding dimension mismatch: expected {expected}, got {got}"
+                    )),
+                },
+            },
+            KbError::EmbeddingApi { status, .. } if is_auth_rejection_status(status) => {
+                Self::provider_auth_failed(crate::kb::error::EMBEDDING_KEY_REJECTED_DETAIL)
+            }
             KbError::EmbeddingApi { status, .. } => Self {
                 status: StatusCode::BAD_GATEWAY,
                 body: ErrorBody {
@@ -403,6 +516,9 @@ impl From<KbError> for ApiError {
                     detail: Some(format!("upstream embedding API returned status {status}")),
                 },
             },
+            KbError::ChatApi { status, .. } if is_auth_rejection_status(status) => {
+                Self::provider_auth_failed(crate::kb::error::CHAT_KEY_REJECTED_DETAIL)
+            }
             KbError::ChatApi { status, .. } => Self {
                 status: StatusCode::BAD_GATEWAY,
                 body: ErrorBody {
@@ -410,6 +526,18 @@ impl From<KbError> for ApiError {
                     detail: Some(format!("upstream chat API returned status {status}")),
                 },
             },
+            KbError::Http(e) => {
+                // The cause (connect, timeout, decode) goes to the log. The
+                // answer names only the upstream: the error holds no URL.
+                tracing::warn!(target: "kb::api", error = %e, "upstream request failed");
+                Self {
+                    status: StatusCode::BAD_GATEWAY,
+                    body: ErrorBody {
+                        error: "upstream_unreachable".into(),
+                        detail: Some(crate::kb::error::UPSTREAM_UNREACHABLE_DETAIL.into()),
+                    },
+                }
+            }
             other => Self {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 body: ErrorBody {
@@ -546,6 +674,9 @@ struct ReEmbedRequest {
 struct ReEmbedResponse {
     total_chunks_examined: usize,
     chunks_re_embedded: usize,
+    /// Chunks a real run would re-embed; only non-zero when `dry_run` is true.
+    chunks_would_re_embed: usize,
+    dry_run: bool,
     chunks_skipped: usize,
     errors: Vec<String>,
     elapsed_ms: u64,
@@ -556,6 +687,8 @@ impl From<&BulkReEmbedReport> for ReEmbedResponse {
         Self {
             total_chunks_examined: r.total_chunks_examined,
             chunks_re_embedded: r.chunks_re_embedded,
+            chunks_would_re_embed: r.chunks_would_re_embed,
+            dry_run: r.dry_run,
             chunks_skipped: r.chunks_skipped,
             errors: r.errors.clone(),
             elapsed_ms: r.elapsed_ms,
@@ -821,6 +954,23 @@ fn build_intelligence_extractor(cfg: &KbConfig) -> CombinedLlmExtractor {
 // Handlers.
 // ────────────────────────────────────────────────────────────────────────────
 
+/// 404 when a group id names no group, with the same `not_found` body the
+/// group CRUD routes answer. One check for the doors that take a group id in
+/// a query or body — `POST /search` `groups`, `GET /graph` `group`,
+/// `GET /groups/{id}/documents` — so an unknown id is refused at the door
+/// instead of silently reading as an empty group. (Ingest and the group CRUD
+/// routes carry the same check already.)
+///
+/// # Errors
+///
+/// Returns the store error when the group lookup fails.
+async fn ensure_group_exists(store: &dyn KbStore, id: &str) -> Result<(), ApiError> {
+    if store.get_group(id).await.map_err(ApiError::from)?.is_none() {
+        return Err(ApiError::not_found(format!("group {id} not found")));
+    }
+    Ok(())
+}
+
 async fn search(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -831,6 +981,11 @@ async fn search(
         return Err(ApiError::bad_request("query must not be empty".into()).into());
     }
     let ctx = ensure_kb_ctx(&state).await?;
+    // An unknown group id is a 404 at the door, before the embedding call —
+    // not an empty search answer.
+    for group_id in &body.groups {
+        ensure_group_exists(ctx.store.as_ref(), group_id).await?;
+    }
 
     let mut retriever = Retriever::new(
         ctx.cfg.clone(),
@@ -1037,6 +1192,9 @@ async fn get_graph(
 ) -> Result<Json<GraphResponse>, (StatusCode, Json<ErrorBody>)> {
     check_auth(&state, &headers)?;
     let ctx = ensure_kb_ctx(&state).await?;
+    if let Some(group) = q.group.as_deref() {
+        ensure_group_exists(ctx.store.as_ref(), group).await?;
+    }
     let limit = effective_graph_limit(q.limit, ctx.cfg.graph_max_nodes);
     let graph = ctx
         .intel
@@ -1096,6 +1254,14 @@ async fn re_extract_document(
     // — re-extract is the synchronous, operator-initiated path where the
     // truth can actually be delivered (plan 109).
     if !chunk_refs.is_empty() && summary.failed_chunks >= chunk_refs.len() {
+        // The chat endpoint refused the key on the chunks it failed: the same
+        // provider_auth_failed answer as the other routes, not a generic
+        // extraction failure.
+        if summary.provider_auth_rejected {
+            return Err(
+                ApiError::provider_auth_failed(crate::kb::error::CHAT_KEY_REJECTED_DETAIL).into(),
+            );
+        }
         let reason = summary
             .error
             .clone()
@@ -1237,6 +1403,30 @@ async fn delete_group(
     check_auth(&state, &headers)?;
     let ctx = ensure_kb_ctx(&state).await?;
     let deleted = ctx.store.delete_group(&id).await.map_err(ApiError::from)?;
+    // A group that was not there is not a success: `deleted:false` under a 200
+    // reads as done to a client that checks only the status.
+    if !deleted {
+        return Err(ApiError::not_found(format!("group {id} not found")).into());
+    }
+    // The persona can still carry this id in `always_on_kbs` (set via
+    // PUT /api/v1/personality). Left behind, it rides back on every request
+    // that echoes the persona — the console sends the list as `groups` on
+    // every chat search, and the door check would 404 the whole request, so
+    // the chat loses all KB context. Cleaned in the same request, writing
+    // persona.toml only when it actually held the id. The group is already
+    // gone at this point, so a cleanup failure is named as such instead of
+    // reading as "not deleted".
+    let profile = crate::profile::ProfileManager::active().map_err(|error| {
+        ApiError::internal(format!(
+            "group {id} was deleted, but resolving the active profile failed: {error:#}"
+        ))
+    })?;
+    if let Err(error) = crate::persona::remove_always_on_group(&profile, &id) {
+        return Err(ApiError::internal(format!(
+            "group {id} was deleted, but removing it from the persona's always_on_kbs failed: {error:#}"
+        ))
+        .into());
+    }
     Ok(Json(DeleteGroupResponse { id, deleted }))
 }
 
@@ -1247,6 +1437,7 @@ async fn list_group_documents(
 ) -> Result<Json<Vec<DocumentSummary>>, (StatusCode, Json<ErrorBody>)> {
     check_auth(&state, &headers)?;
     let ctx = ensure_kb_ctx(&state).await?;
+    ensure_group_exists(ctx.store.as_ref(), &id).await?;
     let docs = ctx
         .store
         .list_group_documents(&id)
@@ -1285,6 +1476,10 @@ async fn remove_group_document(
         .remove_document_from_group(&doc_id, &id)
         .await
         .map_err(ApiError::from)?;
+    // No such membership: nothing was removed, so not a success.
+    if !ok {
+        return Err(ApiError::not_found(format!("document {doc_id} is not in group {id}")).into());
+    }
     Ok(Json(OkResponse { ok }))
 }
 
@@ -1694,9 +1889,93 @@ mod tests {
         assert!(guard.is_none());
     }
 
+    /// A KB error detail that names an endpoint with userinfo and a query
+    /// string leaves the body without either. The host stays, so the caller can
+    /// still see which upstream failed.
+    #[test]
+    fn kb_error_body_drops_userinfo_and_query_from_an_endpoint() {
+        let raw = "custom:https://user:secret@host/v1?key=abc";
+        let (status, Json(body)): (StatusCode, Json<ErrorBody>) =
+            ApiError::bad_request(format!("embedding endpoint {raw} is not configured")).into();
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let wire = serde_json::to_string(&body).expect("serialize error body");
+        assert!(
+            !wire.contains("secret"),
+            "userinfo reached the body: {wire}"
+        );
+        assert!(!wire.contains("key=abc"), "query reached the body: {wire}");
+        assert!(wire.contains("host/v1"), "host was removed: {wire}");
+    }
+
+    fn mapped(err: KbError) -> (StatusCode, String, String) {
+        let api = ApiError::from(err);
+        (
+            api.status,
+            api.body.error,
+            api.body.detail.unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn extraction_failure_on_the_callers_file_maps_to_422() {
+        let (status, code, detail) = mapped(KbError::Extraction {
+            extractor: "unpdf".into(),
+            message: "invalid file header".into(),
+        });
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(code, "unprocessable_document");
+        assert!(detail.contains("invalid file header"), "{detail}");
+    }
+
+    #[test]
+    fn extractor_upstream_failure_maps_to_502_and_names_the_upstream() {
+        let (status, code, detail) = mapped(KbError::ExtractorUnavailable {
+            extractor: "MineruExtractor".into(),
+            message: "mineru sidecar 500: rantaiclaw_secret_body".into(),
+        });
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(code, "extractor_unavailable");
+        assert!(detail.contains("MineruExtractor"), "{detail}");
+        assert!(detail.contains("upstream"), "{detail}");
+        assert!(
+            !detail.contains("rantaiclaw_secret_body"),
+            "the upstream's response body stays in the log: {detail}"
+        );
+    }
+
+    #[test]
+    fn dimension_mismatch_maps_to_409_naming_both_sizes() {
+        let (status, code, detail) = mapped(KbError::DimensionMismatch {
+            expected: 1024,
+            got: 768,
+            index: 0,
+        });
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(code, "dimension_mismatch");
+        assert!(
+            detail.contains("expected 1024") && detail.contains("got 768"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn length_mismatch_stays_an_internal_error() {
+        let (status, code, _) = mapped(KbError::LengthMismatch {
+            kind: "embedding batch",
+            left: 2,
+            right: 3,
+        });
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(code, "internal_error");
+    }
+
     #[test]
     fn resolve_key_empty_when_no_key_and_no_openrouter_env() {
-        std::env::remove_var("OPENROUTER_API_KEY");
+        // `resolve_key` reads `OPENROUTER_API_KEY`, and another test may write
+        // it — so the crate lock is held for the whole read.
+        let _env = crate::test_env::ENV_LOCK.blocking_lock();
+        let _openrouter = crate::test_env::EnvGuard::unset("OPENROUTER_API_KEY");
         assert!(crate::kb::config::KbConfig::resolve_key("").is_empty());
     }
 
@@ -1758,6 +2037,19 @@ mod tests {
         assert_eq!(resp.by_model.len(), 3);
     }
 
+    /// Control for the transport mapping: an answer from the embedding service
+    /// with an error status keeps its own code, whatever the status is.
+    #[test]
+    fn embedding_api_error_status_still_answers_embedding_upstream() {
+        let (status, code, detail) = mapped(KbError::EmbeddingApi {
+            status: 500,
+            body: "upstream body".into(),
+        });
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(code, "embedding_upstream");
+        assert_eq!(detail, "upstream embedding API returned status 500");
+    }
+
     #[test]
     fn kb_error_to_api_error_status_mapping() {
         let cases = [
@@ -1791,6 +2083,30 @@ mod tests {
                 },
                 StatusCode::BAD_GATEWAY,
                 "chat_upstream",
+            ),
+            (
+                KbError::EmbeddingApi {
+                    status: 401,
+                    body: "x".into(),
+                },
+                StatusCode::BAD_GATEWAY,
+                "provider_auth_failed",
+            ),
+            (
+                KbError::EmbeddingApi {
+                    status: 403,
+                    body: "x".into(),
+                },
+                StatusCode::BAD_GATEWAY,
+                "provider_auth_failed",
+            ),
+            (
+                KbError::ChatApi {
+                    status: 401,
+                    body: "x".into(),
+                },
+                StatusCode::BAD_GATEWAY,
+                "provider_auth_failed",
             ),
             (
                 KbError::Other("x".into()),

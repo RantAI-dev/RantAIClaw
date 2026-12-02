@@ -36,7 +36,7 @@ use crate::kb::retrieve::format::format_context_for_prompt;
 use crate::kb::retrieve::{RetrieveOptions, Retriever, SourceRef};
 use crate::kb::store::sqlite::SqliteStore;
 use crate::kb::store::{Graph, IntelligenceStore, KbStore};
-use crate::kb::{Document, DocumentId, KbConfig, KbGroupSummary, KbResult, SearchResult};
+use crate::kb::{Document, DocumentId, KbConfig, KbError, KbGroupSummary, KbResult, SearchResult};
 
 /// Per-chunk preview width in the TOON `chunks` table. The table is a
 /// machine-readable index; the full chunk text reaches the agent through the
@@ -248,7 +248,7 @@ impl KbCommand {
             }
             Self::Graph { group, limit, json } => {
                 let intel: Arc<dyn IntelligenceStore> = concrete;
-                cmd_graph(&cfg, intel, group, limit, json).await
+                cmd_graph(&cfg, store, intel, group, limit, json).await
             }
         }
     }
@@ -268,6 +268,12 @@ async fn cmd_search(
     category: Option<String>,
     json: bool,
 ) -> KbResult<i32> {
+    // An unknown `--group` id is refused before any work — the same
+    // `not_found` line the ingest door prints for an unknown name.
+    if let Err(missing) = ensure_group_ids_exist(store.as_ref(), &groups).await? {
+        print_error_toon("not_found", &format!("group {missing} not found"));
+        return Ok(1);
+    }
     let embedder = embed::make_provider(cfg)?;
     let reranker = rerank::make_reranker(cfg).map(Arc::from);
 
@@ -362,6 +368,31 @@ async fn resolve_group_names(
     Ok(Ok(ids))
 }
 
+/// Check every `--group` id names a group that exists. The search and graph
+/// doors take group IDS (unlike `ingest --group`, which takes names), so an
+/// id no group has is refused at the door instead of silently answering an
+/// empty result. The outer `Result` is the store failing; the inner `Err`
+/// carries the first unknown id.
+///
+/// # Errors
+///
+/// Returns a [`KbError`] when the group list cannot be read from the store.
+async fn ensure_group_ids_exist(
+    store: &dyn KbStore,
+    ids: &[String],
+) -> KbResult<Result<(), String>> {
+    if ids.is_empty() {
+        return Ok(Ok(()));
+    }
+    let groups = store.list_groups().await?;
+    for id in ids {
+        if !groups.iter().any(|g| &g.id == id) {
+            return Ok(Err(id.clone()));
+        }
+    }
+    Ok(Ok(()))
+}
+
 async fn cmd_ingest(
     cfg: &KbConfig,
     store: Arc<dyn KbStore>,
@@ -385,8 +416,24 @@ async fn cmd_ingest(
         }
     };
 
-    // 1. Extract content from disk.
-    let processed = process_file(cfg, &path, ProcessingOptions::default()).await?;
+    // 1. Extract content from disk. A failure here is an answer, not an internal
+    //    fault: the same two codes the gateway answers with (422 and 502).
+    let processed = match process_file(cfg, &path, ProcessingOptions::default()).await {
+        Ok(processed) => processed,
+        Err(e @ KbError::Extraction { .. }) => {
+            print_error_toon("unprocessable_document", &e.to_string());
+            return Ok(1);
+        }
+        Err(KbError::ExtractorUnavailable { extractor, message }) => {
+            tracing::warn!(target: "kb::ingest", %extractor, "extractor upstream failed: {message}");
+            print_error_toon(
+                "extractor_unavailable",
+                &format!("the {extractor} upstream is unreachable or returned an error"),
+            );
+            return Ok(1);
+        }
+        Err(e) => return Err(e),
+    };
 
     // 2. Pick a title — explicit override, else the file stem, else the
     //    full path string as last resort.
@@ -714,8 +761,10 @@ async fn cmd_re_embed(
         println!("{}", re_embed_to_json(&report, elapsed_ms));
     } else {
         let row = serde_json::json!({
+            "dry_run": report.dry_run,
             "examined": report.total_chunks_examined,
             "re_embedded": report.chunks_re_embedded,
+            "would_re_embed": report.chunks_would_re_embed,
             "skipped": report.chunks_skipped,
             "errors": report.errors.len(),
             "elapsed_ms": elapsed_ms,
@@ -725,7 +774,15 @@ async fn cmd_re_embed(
             super::format_toon(
                 "result",
                 &[row],
-                &["examined", "re_embedded", "skipped", "errors", "elapsed_ms"],
+                &[
+                    "dry_run",
+                    "examined",
+                    "re_embedded",
+                    "would_re_embed",
+                    "skipped",
+                    "errors",
+                    "elapsed_ms",
+                ],
             )
         );
     }
@@ -781,11 +838,22 @@ async fn cmd_intelligence(
 
 async fn cmd_graph(
     cfg: &KbConfig,
+    store: Arc<dyn KbStore>,
     intel: Arc<dyn IntelligenceStore>,
     group: Option<String>,
     limit: Option<usize>,
     json: bool,
 ) -> KbResult<i32> {
+    // An unknown `--group` id is refused before any work — the same
+    // `not_found` line the ingest door prints for an unknown name.
+    if let Some(group) = &group {
+        if let Err(missing) =
+            ensure_group_ids_exist(store.as_ref(), std::slice::from_ref(group)).await?
+        {
+            print_error_toon("not_found", &format!("group {missing} not found"));
+            return Ok(1);
+        }
+    }
     let limit = limit.unwrap_or(cfg.graph_max_nodes);
     let graph = intel.graph(group.as_deref(), limit).await?;
     if json {
@@ -941,22 +1009,7 @@ fn cmd_status_sync(
     vision_api_key: Option<&str>,
     json: bool,
 ) -> KbResult<i32> {
-    let emb_cfg = embedding_api_key.unwrap_or_default();
-    let source = if std::env::var("KB_EMBEDDING_API_KEY")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
-    {
-        "env"
-    } else if !emb_cfg.is_empty() {
-        "config"
-    } else if std::env::var("OPENROUTER_API_KEY")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
-    {
-        "openrouter_env"
-    } else {
-        "none"
-    };
+    let source = super::activation::embedding_key_source(embedding_api_key);
     let vision_configured = vision_api_key.map(|v| !v.is_empty()).unwrap_or(false)
         || std::env::var("KB_EXTRACT_VISION_API_KEY")
             .map(|v| !v.is_empty())
@@ -1013,49 +1066,65 @@ fn cmd_status_sync(
 }
 
 /// `kb enable` / `kb disable` — the ONLY KbCommand arms that write config.
-/// Load fresh from disk, mutate, save (same discipline as the gateway's
-/// PUT): persisting a stale in-memory snapshot would clobber concurrent
-/// edits. Enable refuses when no embedding key resolves anywhere, so it
-/// cannot persist a config the gateway then 503s on (plan 103 agreement).
+/// The work is in [`super::activation::set_enabled`]: enabling refuses when no
+/// embedding key resolves or the endpoint does not answer with vectors of the
+/// configured size, and the result reports what `config.toml` holds after the
+/// save, never the value that was requested.
 async fn cmd_set_enabled(enabled: bool) -> KbResult<i32> {
-    let mut fresh = crate::config::Config::load_or_init()
-        .await
-        .map_err(|e| crate::kb::KbError::Other(format!("config load: {e}")))?;
-    if enabled {
-        let key_resolves = fresh
-            .knowledge
-            .embedding_api_key
-            .as_deref()
-            .map(|v| !v.is_empty())
-            .unwrap_or(false)
-            || std::env::var("KB_EMBEDDING_API_KEY")
-                .map(|v| !v.is_empty())
-                .unwrap_or(false)
-            || std::env::var("OPENROUTER_API_KEY")
+    match Box::pin(super::activation::set_enabled(enabled)).await? {
+        super::activation::Activation::Refused { code, message } => {
+            print_error_toon(code, &message);
+            Ok(1)
+        }
+        super::activation::Activation::Persisted(persisted) => {
+            let env_key_set = std::env::var("KB_EMBEDDING_API_KEY")
                 .map(|v| !v.is_empty())
                 .unwrap_or(false);
-        if !key_resolves {
-            print_error_toon(
-                "no_credential",
-                "cannot activate the knowledge base without an embedding key;                  run `rantaiclaw setup knowledge` or set KB_EMBEDDING_API_KEY",
+            let note = if persisted {
+                "knowledge base activated"
+            } else if env_key_set {
+                "deactivated in config.toml; KB_EMBEDDING_API_KEY is set in the environment \
+                 and keeps the knowledge base on while it stays set"
+            } else {
+                "deactivated; credentials kept"
+            };
+            let row = serde_json::json!({ "enabled": persisted, "note": note });
+            print!(
+                "{}",
+                super::format_toon("result", &[row], &["enabled", "note"])
             );
-            return Ok(1);
+            Ok(0)
         }
     }
-    fresh.knowledge.enabled = enabled;
-    fresh
-        .save()
-        .await
-        .map_err(|e| crate::kb::KbError::Other(format!("config save: {e}")))?;
-    let row = serde_json::json!({
-        "enabled": enabled,
-        "note": if enabled { "knowledge base activated" } else { "deactivated; credentials kept" },
-    });
-    print!(
-        "{}",
-        super::format_toon("result", &[row], &["enabled", "note"])
-    );
-    Ok(0)
+}
+
+/// The row the CLI prints under `error[1]{code,message}:` when the upstream
+/// model service did not answer. The detail names the service without its URL,
+/// so the endpoint never reaches stdout.
+pub fn upstream_unreachable_line() -> String {
+    format!(
+        "upstream_unreachable,{}",
+        crate::kb::error::UPSTREAM_UNREACHABLE_DETAIL
+    )
+}
+
+/// The row the CLI prints under `error[1]{code,message}:` when an upstream
+/// service refused the API key sent to it (HTTP 401 or 403). `detail` is one
+/// of the fixed key-rejected sentences in `kb::error` — the same words the
+/// gateway's `provider_auth_failed` answers carry — so the upstream body,
+/// URL and key never reach stdout.
+pub fn provider_auth_failed_line(detail: &str) -> String {
+    format!("provider_auth_failed,{detail}")
+}
+
+/// The row the CLI prints under `error[1]{code,message}:` when an upstream
+/// embedding or chat endpoint answered with an error status that is not a
+/// rejected key: the same code and words the gateway's `embedding_upstream`
+/// and `chat_upstream` answers carry. Only the status is interpolated, so
+/// the upstream body — which can echo the credential back — and the URL
+/// never reach stdout.
+pub fn upstream_api_status_line(service: &str, status: u16) -> String {
+    format!("{service}_upstream,upstream {service} API returned status {status}")
 }
 
 fn print_error_toon(code: &str, message: &str) {
@@ -1127,8 +1196,10 @@ fn drift_to_json(r: &DriftReport) -> String {
 
 fn re_embed_to_json(r: &BulkReEmbedReport, elapsed_ms: u64) -> String {
     let payload = serde_json::json!({
+        "dry_run": r.dry_run,
         "examined": r.total_chunks_examined,
         "re_embedded": r.chunks_re_embedded,
+        "would_re_embed": r.chunks_would_re_embed,
         "skipped": r.chunks_skipped,
         "errors": r.errors,
         "elapsed_ms": elapsed_ms,
@@ -1153,5 +1224,56 @@ mod tests {
         };
         let v: serde_json::Value = serde_json::from_str(&super::graph_to_json(&g)).unwrap();
         assert_eq!(v["edges"][0]["weight"], 3);
+    }
+
+    #[test]
+    fn upstream_unreachable_line_is_the_fixed_text_without_an_endpoint() {
+        let line = super::upstream_unreachable_line();
+        assert_eq!(
+            line,
+            "upstream_unreachable,the upstream model service did not answer; check its base URL and that it is running"
+        );
+        assert!(
+            !line.contains("://") && !line.contains("secret") && !line.contains("key=abc"),
+            "the CLI line names the endpoint: {line}"
+        );
+    }
+
+    #[test]
+    fn provider_auth_failed_line_is_the_fixed_code_and_sentence_without_an_endpoint() {
+        let embedding =
+            super::provider_auth_failed_line(crate::kb::error::EMBEDDING_KEY_REJECTED_DETAIL);
+        let chat = super::provider_auth_failed_line(crate::kb::error::CHAT_KEY_REJECTED_DETAIL);
+        assert_eq!(
+            embedding,
+            "provider_auth_failed,the embedding provider rejected the API key; check the key"
+        );
+        assert_eq!(
+            chat,
+            "provider_auth_failed,the chat provider rejected the API key; check the key"
+        );
+        assert!(
+            !embedding.contains("://") && !chat.contains("://"),
+            "the CLI line names the endpoint: {embedding} / {chat}"
+        );
+    }
+
+    #[test]
+    fn upstream_api_status_line_names_the_status_and_never_the_body() {
+        let embedding = super::upstream_api_status_line("embedding", 500);
+        let chat = super::upstream_api_status_line("chat", 429);
+        assert_eq!(
+            embedding,
+            "embedding_upstream,upstream embedding API returned status 500"
+        );
+        assert_eq!(chat, "chat_upstream,upstream chat API returned status 429");
+        assert!(
+            !embedding.contains("body=") && !chat.contains("body="),
+            "the CLI line carries the upstream body: {embedding} / {chat}"
+        );
+        assert!(
+            !embedding.contains("://") && !chat.contains("://"),
+            "the CLI line names the endpoint: {embedding} / {chat}"
+        );
     }
 }

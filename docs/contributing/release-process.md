@@ -137,13 +137,27 @@ Publish-mode guardrails:
 - Artifacts are verified before publish.
 
 The GHCR image is **not** a guardrail, and does not gate the release. `Pub
-Release` pushes `ghcr.io/<owner>/<repo>:<tag>` from the same job, but *after*
-`Create GitHub Release`, and the push step carries `continue-on-error: true`.
+Release` pushes `ghcr.io/<owner>/<repo>:<tag>` — and, for the highest release,
+`:latest`, the tag that names the most recent release — from the same job, but
+*after* `Create GitHub Release`, and the push step carries `continue-on-error: true`.
 That ordering is deliberate: before v0.6.50 the multi-arch image build ran under
 QEMU and regularly exceeded the 90-minute job timeout, which cancelled the runner
 and left already-built, already-signed binaries unpublished. The release page now
 goes live the moment cosign finishes, and the image can take its time — or fail —
 without taking the release with it.
+
+Two things decide whether a run moves `:latest`. A publish-mode dispatch moves it
+even when the release stays a draft, because the dispatch `draft` input defaults to
+true and the image push does not look at it. A verification-only dry run
+(`publish_release=false`) never moves it. And an older tag never moves it: the
+`Compute Docker release tags` step lists the `v*` tags on origin and adds `:latest`
+only when the release tag is the highest one, so re-running the image push for
+v0.34.0-alpha after v0.35.0-alpha shipped gives the image its `:v0.34.0-alpha` and
+`:sha-<12>` tags and leaves `:latest` where it is. The order is by version, with
+a bare release above its own pre-releases (`v0.35.0` is above `v0.35.0-rc.1`, which
+is above `v0.35.0-alpha`). If the step cannot list the tags, origin does not list the
+release tag, or the decision fails, it leaves `:latest` out and prints a warning.
+`scripts/ci/release_latest_tag.sh --self-test` covers the order.
 
 The practical consequence is in step 6: a green `Publish Release` job does **not**
 mean the image was pushed.
@@ -154,17 +168,20 @@ mean the image was pushed.
 
 1. Ensure required checks are green on latest `main`.
 2. Confirm no high-priority incidents or known regressions are open.
-3. Confirm installer and Docker workflows are healthy on recent `main` commits.
+3. Confirm installer and Docker workflows are healthy on recent `main` commits. The
+   Docker image of `main` is built nightly as `:edge`, so the latest `:edge` build
+   is what tells you whether `main` still builds.
 
 ### 2) Land the version bump on `main`
 
 The tag is cut from a commit, so the version has to be in `main` before you tag —
 `cut_release_tag.sh` will otherwise stamp a release whose `Cargo.toml` still
-claims the previous version. Open an ordinary PR touching exactly three files:
+claims the previous version. Open an ordinary PR touching exactly four files:
 
 - `Cargo.toml` — the new version
 - `Cargo.lock` — regenerate with `cargo check --offline` (`--locked` refuses, by design)
 - `CHANGELOG.md` — a new section for the version
+- `src/webui.rs`, the `CLAW_UI_RELEASE` pin: the claw-ui release that the console install fetches. Cut and publish that claw-ui release first, because the pin must name a tag that exists
 
 Choose the bump by what the release actually contains, not by how much work went
 into it: a new CLI surface or a changed API contract is minor; anything else is
@@ -175,7 +192,8 @@ Run the release gates locally before opening it — these are what
 `verify-update-cycle` runs, and they are cheap:
 
 ```bash
-cargo test --locked --test schema_drift --test config_migration_roundtrip
+cargo test --locked --test it schema_drift::
+cargo test --locked --test it config_migration_roundtrip::
 cargo test --locked --lib config::migrations
 cargo test --locked --lib sessions::migrations
 ```
@@ -262,8 +280,8 @@ correct outcome.
 ### 5) Monitor publish run
 
 A tag push starts exactly two workflows: `Pub Release` and `Workflow Sanity`.
-`Pub Docker Img` is **not** one of them — its triggers are `push` to `main`,
-pull requests, and manual dispatch, so it never sees a tag ref. The release image
+`Pub Docker Img` is **not** one of them — its triggers are a nightly schedule,
+pull requests, and manual dispatch; there is no tag trigger. The release image
 comes from `Pub Release` itself; nothing is missing when `Pub Docker Img` stays
 quiet during a release.
 
@@ -300,6 +318,8 @@ Expected publish outputs:
 
    Anything other than `success` means the tag exists but the image does not.
    Re-run that step or push the image manually; the release itself is unaffected.
+   That same push is what moves `:latest` when the release is the highest tag, so a
+   failed step leaves `:latest` pointing at the previous release.
 
    Reading GHCR directly needs a token with the `read:packages` scope. Without
    it both `ghcr.io/token` and the registry API answer 401/403 for a missing

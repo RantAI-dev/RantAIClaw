@@ -116,6 +116,7 @@ comes when a request is sent.
 | `lmstudio` | `lm-studio` | Yes | (optional; local by default) |
 | `llamacpp` | `llama.cpp` | Yes | `LLAMACPP_API_KEY` (optional; only if server auth is enabled) |
 | `nvidia` | `nvidia-nim`, `build.nvidia.com` | No | `NVIDIA_API_KEY` |
+| `ovhcloud` | `ovh` | No | `OVH_AI_ENDPOINTS_ACCESS_TOKEN` |
 | `astrai` | — | No | `ASTRAI_API_KEY` |
 
 The OpenAI-compatible, Anthropic, OpenRouter, Ollama and Bedrock providers
@@ -241,6 +242,11 @@ Image markers (``[IMAGE:<source>]``) reach the model as image parts on these pro
 - RantaiClaw normalizes a trailing `/api` in `api_url` automatically.
 - If `default_model` ends with `:cloud` while `api_url` is local or unset, config validation fails early with an actionable error.
 - Local Ollama model discovery intentionally excludes `:cloud` entries to avoid selecting cloud-only models in local mode.
+
+### LM Studio Notes
+
+- Provider ID: `lmstudio` (alias: `lm-studio`)
+- Default endpoint: `http://localhost:1234/v1`; when `api_url` is set, requests go to that base URL instead.
 
 ### llama.cpp Server Notes
 

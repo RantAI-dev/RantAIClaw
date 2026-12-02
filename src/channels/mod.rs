@@ -18,18 +18,13 @@
 
 pub mod admin;
 
-// Four of the module's ten external symbols live in the CLI surface, so they
-// keep their `crate::channels::` path.
 pub use admin::doctor_channels;
-// `main.rs` declares its own `mod channels`, so the binary reaches these
-// through `channels::` while the library target does not use them — which the
-// lib-only lint pass reads as an unused import. The binary's use is real; the
-// allow is about which target is being compiled, not about dead code.
+// The binary reaches the channel administration surface through
+// `rantaiclaw::channels::…`, so these four are part of the module's public
+// surface. The rest stay crate-internal.
+pub use admin::{announce_daemon_reload, channel_roster, handle_command, reload_managed_daemon};
 #[allow(unused_imports)]
-pub(crate) use admin::{
-    announce_daemon_reload, channel_roster, handle_command, reload_managed_daemon,
-    reload_managed_daemon_non_blocking, systemd_restart_args,
-};
+pub(crate) use admin::{reload_managed_daemon_non_blocking, systemd_restart_args};
 pub mod approval_relay;
 pub mod auto_start_state;
 pub mod cli;
@@ -461,17 +456,21 @@ impl Default for ChannelsRegistry {
 /// into. The WARN sentence names the on-host `channels pair` CLI and the
 /// in-chat `/bind` (guest) and `/claim` (owner) steps that grant access,
 /// without naming the sender's identifier, which a journal reader would
-/// otherwise learn.
+/// otherwise learn. On Slack the in-chat steps are printed without a slash:
+/// Slack swallows any message starting with `/` that is not a registered slash
+/// command, so the slash form is not a hint the sender can act on.
 ///
 /// `channel` is the CLI surface name (`whatsapp_web`, `discord`, `slack`,
 /// `lark`) the operator types into `rantaiclaw channels pair --channel`.
 /// The same keys are accepted by `commands.rs` and are the catalog entries
 /// the `ChannelSupport` enum enumerates.
 pub(crate) fn rejected_sender_warn(channel: &str, redacted_id: &str) -> String {
+    let bind = pairing::pairing_command_hint("/bind <code>", Some(channel));
+    let claim = pairing::pairing_command_hint("/claim <code>", Some(channel));
     format!(
         "{channel}: ignoring unauthorized sender ({redacted_id}); to allow them, mint a code \
          with `rantaiclaw channels pair --channel {channel} --no-owner` and have them DM \
-         `/bind <code>`, or mint without `--no-owner` and have them DM `/claim <code>`"
+         `{bind}`, or mint without `--no-owner` and have them DM `{claim}`"
     )
 }
 
@@ -611,7 +610,7 @@ pub(crate) struct ChannelRuntimeContext {
 /// `scripts/ci/check_channel_maturity.sh` instead of trusted.
 ///
 /// Rows stay on one line: that gate parses them.
-pub(crate) const CHANNEL_CATALOG: [(&str, &str, ChannelSupport, ChannelVerification); 17] = [
+pub const CHANNEL_CATALOG: [(&str, &str, ChannelSupport, ChannelVerification); 17] = [
     (
         "telegram",
         "Telegram",
@@ -636,14 +635,14 @@ pub(crate) const CHANNEL_CATALOG: [(&str, &str, ChannelSupport, ChannelVerificat
         ChannelSupport::UnderDevelopment,
         ChannelVerification::NotDriven,
     ),
-    // `webhook` is not a `Channel` implementer at all — the gateway serves it —
-    // so it was never in the four the owner named, and the promotion checklist
-    // in `docs/reference/channels.md` cannot even be run against it. It is
-    // `UnderDevelopment` by that fact, not by falling through a default.
+    // `webhook` is not a `Channel` implementer. The gateway serves it, so the
+    // promotion checklist in `docs/reference/channels.md` cannot be run
+    // against it. It carries `GatewayServed`, not `UnderDevelopment`, which
+    // would claim a listener that was never started.
     (
         "webhook",
         "Webhook",
-        ChannelSupport::UnderDevelopment,
+        ChannelSupport::GatewayServed,
         ChannelVerification::NotDriven,
     ),
     (
@@ -729,9 +728,12 @@ pub(crate) const CHANNEL_CATALOG: [(&str, &str, ChannelSupport, ChannelVerificat
 /// carrying it. The commitment is what survives here; the evidence moved to
 /// [`ChannelVerification`].
 ///
-/// Two values, not a ladder. A third ("beta", "deprecated") would need a
-/// definition in `docs/reference/channels.md` and a rule for reaching it before
-/// it meant anything, and neither exists.
+/// `Supported` and `UnderDevelopment` are the two rungs. A third rung ("beta",
+/// "deprecated") would need a definition in `docs/reference/channels.md` and a
+/// rule for reaching it before it meant anything, and neither exists.
+/// [`ChannelSupport::GatewayServed`] is not a third rung. The rungs say how
+/// committed the project is to a channel. `GatewayServed` says who serves the
+/// row, for the one row that has no `Channel` implementer.
 ///
 /// `pub` rather than `pub(crate)` because `TuiContext` is public and carries it,
 /// and because it is already public over the wire on `/api/v1/channels`.
@@ -743,6 +745,12 @@ pub enum ChannelSupport {
     Supported,
     /// Ships, but outside what an alpha release claims.
     UnderDevelopment,
+    /// Not a maturity rung. The row has no `Channel` implementer: the gateway
+    /// serves its route itself (`/webhook`). The verification checklist cannot
+    /// be run against a route with no channel behind it. Defined in
+    /// `docs/reference/channels.md`, under "The one row that is on neither
+    /// rung".
+    GatewayServed,
 }
 
 impl ChannelSupport {
@@ -756,6 +764,7 @@ impl ChannelSupport {
         match self {
             Self::Supported => "supported",
             Self::UnderDevelopment => "under development",
+            Self::GatewayServed => "served by the gateway",
         }
     }
 }
@@ -902,7 +911,11 @@ fn dm_detection_for(key: &str) -> bool {
 /// configured · supported · not yet verified
 /// configured · under development · not yet verified
 /// ```
-pub(crate) fn channel_roster_note(
+///
+/// A gateway-served row ([`ChannelSupport::GatewayServed`], the `webhook`)
+/// renders the ordinary configured line, because the gateway is serving it. The
+/// special case below is keyed on `UnderDevelopment` alone.
+pub fn channel_roster_note(
     configured: bool,
     support: ChannelSupport,
     verification: ChannelVerification,
@@ -989,7 +1002,7 @@ pub(crate) fn catalog_key_for_provisioner(name: &str) -> &str {
 /// channel. The single check every setup, pairing and cron surface refusing a
 /// locked channel shares, so "is this a channel" and "is it locked" are asked
 /// together exactly once.
-pub(crate) fn locked_channel_key_for_provisioner(name: &str) -> Option<&str> {
+pub fn locked_channel_key_for_provisioner(name: &str) -> Option<&str> {
     let key = catalog_key_for_provisioner(name);
     if channel_catalog_keys().contains(&key)
         && !NON_CHANNEL_CATALOG_KEYS.contains(&key)
@@ -1993,14 +2006,20 @@ pub async fn start_channels_with_cancellation(
 /// NOT also spawn the listeners — a bare `gateway` command has never polled
 /// Telegram and starting to would be a different program.
 ///
+/// `observer` is the process's observer, owned and flushed by the caller (`run_gateway`).
+/// It must be passed through to `build_channel_runtime` instead of letting that
+/// function build a second one: the webhook dispatch records tool-call events
+/// through this observer, and a registry nobody flushes loses them on SIGTERM.
+///
 /// `Ok(None)` when no channel is configured; the bus then stays empty and an
 /// inbound webhook is refused rather than accepted into a queue nothing drains.
 pub(crate) async fn spawn_webhook_dispatch(
     config: &Config,
+    observer: Option<Arc<dyn Observer>>,
     shutdown: CancellationToken,
     bus: Arc<ChannelBus>,
 ) -> Result<Option<tokio::task::JoinHandle<()>>> {
-    let Some(runtime) = build_channel_runtime(config, None).await? else {
+    let Some(runtime) = build_channel_runtime(config, observer).await? else {
         return Ok(None);
     };
     Ok(Some(
@@ -2207,7 +2226,8 @@ pub(crate) async fn run_channel_runtime(
     // watches the shutdown token.
     drop(tx);
 
-    dispatch::run_message_dispatch_loop(rx, ctx, max_in_flight_messages, shutdown.clone()).await;
+    dispatch::run_message_dispatch_loop(rx, ctx.clone(), max_in_flight_messages, shutdown.clone())
+        .await;
 
     if let Some(ref bus) = bus {
         bus.clear().await;
@@ -2231,6 +2251,16 @@ pub(crate) async fn run_channel_runtime(
     for h in handles {
         let _ = h.await;
     }
+
+    // Every listener and the dispatch loop have stopped and been joined, so
+    // nothing records through the context anymore. Flush what this runtime
+    // recorded — the only flush the standalone `channels` server and the
+    // TUI-hosted runtime get, since neither owns an observer above this fn
+    // (the context is cloned into the dispatch loop above precisely so it
+    // survives to here). Under the daemon this flushes the shared daemon
+    // observer early, and the daemon flushes again after its drain: a
+    // repeated OTel flush is harmless and a Prometheus flush is a no-op.
+    ctx.observer.flush();
 
     Ok(())
 }

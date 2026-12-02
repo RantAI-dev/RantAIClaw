@@ -83,7 +83,7 @@ rantaiclaw kb delete <document_id> --hard    # permanent removal
 
 ```bash
 rantaiclaw kb drift                          # report chunks embedded with a non-current model
-rantaiclaw kb re-embed --dry-run             # preview a re-embed run
+rantaiclaw kb re-embed --dry-run             # count what a re-embed would touch (no embedding calls)
 rantaiclaw kb re-embed --include-current     # force re-embed every chunk
 ```
 
@@ -166,20 +166,20 @@ The CLI is the "axi-cli" surface: idempotent, never interactive, defaults to TOO
 
 | Subcommand | Purpose |
 |---|---|
-| `kb search <query>` | Hybrid retrieval. `--top`, `--group`, `--category`, `--json` |
-| `kb ingest <path>` | Extract + chunk + embed + store a file. `--title`, `--category`, `--group`, `--json` |
+| `kb search <query>` | Hybrid retrieval. `--top`, `--group` (a group **ID**, repeatable — an unknown ID exits `1` with a TOON `error[not_found]` block), `--category`, `--json` |
+| `kb ingest <path>` | Extract + chunk + embed + store a file. `--title`, `--category`, `--group` (a group **name**, repeatable — an unknown name exits `1` with a TOON `error[not_found]` block), `--json` |
 | `kb list` | List documents. `--organization`, `--json` |
 | `kb get <id>` | Show one document by ID. `--json` |
 | `kb delete <id>` | Soft-delete a document (sets `deleted_at`). `--hard` for permanent |
 | `kb drift` | Report chunks embedded with a stale model. `--json` |
-| `kb re-embed` | Re-embed chunks. `--include-current`, `--dry-run`, `--batch-size`, `--json` |
+| `kb re-embed` | Re-embed chunks. `--include-current`, `--dry-run` (counts only, no embedding calls), `--batch-size`, `--json` |
 | `kb intelligence <document_id>` | Per-document extracted entities + relations. `--json`. An unknown ID exits `1` with a TOON `error[not_found]` block |
-| `kb graph` | Cross-document knowledge graph. `--group`, `--limit`, `--json` |
+| `kb graph` | Cross-document knowledge graph. `--group` (a group **ID** — an unknown ID exits `1` with a TOON `error[not_found]` block), `--limit`, `--json` |
 
 Exit codes:
 
 - `0` — success
-- `1` — operational failure (document not found, empty extraction). A TOON `error[1]{code,message}:` block is printed to stdout.
+- `1` — operational failure (document not found, unknown group ID or name, empty extraction). A TOON `error[1]{code,message}:` block is printed to stdout.
 - non-zero (other) — internal failure (DB unreachable, bad config). Rendered as a TOON error block.
 
 Full flag list: [commands-reference.md](commands.md#kb-knowledge-base).
@@ -189,7 +189,7 @@ Full flag list: [commands-reference.md](commands.md#kb-knowledge-base).
 When the gateway runs with `--features kb`, the following routes are mounted under `/api/v1/kb/*`:
 
 ```
-POST   /api/v1/kb/search             # JSON body: { "query", "top", "group_ids?", "category?" }
+POST   /api/v1/kb/search             # JSON body: { "query", "top", "groups?", "category?" }
 POST   /api/v1/kb/documents          # multipart file upload + metadata
 GET    /api/v1/kb/documents          # list documents
 GET    /api/v1/kb/documents/{id}     # get one document
@@ -198,11 +198,26 @@ GET    /api/v1/kb/drift              # staleness report
 POST   /api/v1/kb/re-embed           # JSON body: { "include_current?", "dry_run?", "batch_size?" }
 ```
 
+Group IDs are validated at the door: a `groups` id on `POST /search`, a `group` id on `GET /graph?group=<id>`, or the `{id}` on `GET /api/v1/kb/groups/{id}/documents` that no group uses answers `404 not_found` with a detail naming the group, before any embedding call. A group that exists but holds no documents is not refused: those doors answer their normal empty result (`200` with empty `chunks`, an empty graph, or `[]`). A scoped search restricts every candidate source — vector, keyword and GraphRAG — and the document list in its context to the same allowed document set, so an empty group yields no chunks from any arm and cannot fall back to the whole knowledge base.
+
+Deleting a group cleans up its references in the same request: `DELETE /api/v1/kb/groups/{id}` also removes the id from the persona's `always_on_kbs` (set via `PUT /api/v1/personality`), writing `persona.toml` only when it actually held the id, so a client that loads the persona never sends a deleted group as `groups`. If the persona cleanup itself fails, the delete answers `500 internal_error` naming the group as already deleted. `GET /api/v1/personality` answers `always_on_kbs` without ids whose group no longer exists — a read-only filter that also clears ids left behind by deletes from before this behavior — so the file is only rewritten by the next persona save or group delete. See `docs/reference/api-v1.md` for the personality bodies.
+
+`POST /api/v1/kb/re-embed` answers `total_chunks_examined`, `chunks_re_embedded`, `chunks_would_re_embed`, `dry_run`, `chunks_skipped`, `errors` and `elapsed_ms`. With `"dry_run": true` the gateway calls no embedding endpoint and writes nothing: `dry_run` is `true`, `chunks_would_re_embed` holds the count and `chunks_re_embedded` stays `0`.
+
 HTTP error codes specific to this surface (all 503):
 
 - `kb_disabled` — the operator turned the Knowledge Base off (`[knowledge].enabled = false`). Activate it in Configuration → Knowledge Base.
 - `kb_not_configured` — the KB is on but no embedding key resolves. Add a key under Knowledge Base settings.
 - `kb_unavailable` — the KB context failed to initialize for another reason (see gateway logs); fix the environment and restart the gateway.
+
+Errors from a document upload or a search, by who can fix them:
+
+- `unsupported_file_type` (400) — the file extension is not one the KB reads.
+- `unprocessable_document` (422) — the extractor read the file and could not make sense of it, for example a corrupt PDF. Send a different file.
+- `extractor_unavailable` (502) — the extractor service the document went to (MinerU, an OCR or vision endpoint) is down or answered with an error. The document may be fine; retry later. The answer names the extractor and leaves out what the upstream wrote.
+- `embedding_upstream` (502) / `chat_upstream` (502): the embedding or chat endpoint answered with an error status. A 401 or 403 answers `provider_auth_failed` (502) instead, see `docs/reference/api-v1.md`.
+- `upstream_unreachable` (502) — the embedding or chat endpoint did not answer: the request failed before any response arrived. The answer reads "the upstream model service did not answer; check its base URL and that it is running".
+- `dimension_mismatch` (409) — a vector's size disagrees with the size the store was created with, for example because the embedding model changed. The answer reads "expected N, got M". Set `KB_EMBEDDING_DIM` to the store's size, or start a new database.
 
 
 Authentication mirrors the rest of `/api/v1/*`: pairing/bearer-token rules from `[gateway]` apply unchanged. When `require_pairing = false`, requests pass through.
@@ -363,7 +378,7 @@ Response shape:
 GET /api/v1/kb/graph?group=<g>&limit=<n>
 ```
 
-Returns the merged cross-document graph, optionally filtered to one group and capped to `limit` nodes (top-N by degree; default cap from `KB_GRAPH_MAX_NODES`). `group` is optional. A hard server ceiling of **5000 nodes** applies regardless of `limit`/`KB_GRAPH_MAX_NODES`.
+Returns the merged cross-document graph, optionally filtered to one group and capped to `limit` nodes (top-N by degree; default cap from `KB_GRAPH_MAX_NODES`). `group` is optional and takes a group **ID**: an id no group uses answers `404 not_found`. A hard server ceiling of **5000 nodes** applies regardless of `limit`/`KB_GRAPH_MAX_NODES`.
 
 Response shape:
 

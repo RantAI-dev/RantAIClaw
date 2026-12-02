@@ -27,7 +27,8 @@
 //!    - `reject` is accepted for `deny`, `approved` for `approve`
 //!    - the verb is case-insensitive, and a leading `/` is optional
 //!    - **no `--persist`**: a tool approval answers one request, and a trailing
-//!      token makes the whole reply fall through to the agent as ordinary chat
+//!      token means the reply is no tool approval at all (Layer B reads it, or
+//!      the unmatched-reply stage answers it, or it is ordinary chat)
 //!
 //! Layer A resolves a reply only by its request handle or the exact tool
 //! basename — a token naming neither (`/approve kubectl` against a pending
@@ -49,13 +50,25 @@
 //! channel dispatch loop before each inbound message is forwarded to the
 //! agent. It recognises shell-allowlist replies in formats natural over chat:
 //!
-//!    - `/allow brew` / `/allow brew --persist`
+//!    - `/approve brew` — one call only: nothing is held anywhere, so the same
+//!      command asks again on the next call
+//!    - `/allow brew` / `/allow brew --persist` — the wide grant: the basename
+//!      is allowed in every chat until the process restarts (`--persist` also
+//!      writes it to disk, so it survives a restart)
 //!    - `/deny brew`
-//!    - `allow brew`, `deny brew` (slash-less for SMS / WhatsApp)
-//!    - single-char shortcuts: `y brew` (once), `Y brew` (persist),
+//!    - `approve brew`, `allow brew`, `deny brew` (slash-less for SMS /
+//!      WhatsApp)
+//!    - single-char shortcuts: `y brew` (one call), `Y brew` (persist),
 //!      `n brew` (deny). The capital-letter convention mirrors
 //!      `git rebase -i` style and stays consistent with how the
 //!      design doc described the channel UX.
+//!
+//! Every verb that means "yes" — `approve`, `approved`, `yes`, `y`, `ok`, and
+//! the bare forms of them — covers exactly one call. The reply says which
+//! grant it made, so an answer never promises more than it gives. A persist
+//! tail on one of them (`/approve brew --persist`) is dropped, and the reply
+//! says so. For an unallowed command it also names `/allow brew --persist`.
+//! On the risk gate it names nothing, because a risk-gate grant is never saved.
 //!
 //! Returning `Some(reply)` from [`try_handle_reply`] means the
 //! message was consumed; the caller should *not* forward it to the
@@ -79,13 +92,14 @@ use crate::security::{Decision, PendingApprovals, PendingRequest, SecurityPolicy
 /// against `security`. On failure returns `None` so the caller can
 /// route the message to the agent as normal.
 ///
-/// `sender` + `owners` enforce the owner-authority gate: an `allow`/`/allow`
-/// reply that would grant a command is honored **only** from an authorized
-/// owner (`[channels_config] approval_owners`). Being able to chat with the
-/// bot does not make a sender able to approve its shell commands — otherwise
-/// any chat participant could allowlist arbitrary commands for the agent.
-/// `deny` is always honored regardless of sender (denying is safe and lets
-/// anyone stop a pending action).
+/// `sender` + `owners` enforce the owner-authority gate: a reply that grants
+/// something — `approve`/`/approve` (one call) or `allow`/`/allow` (the
+/// session) — is honored **only** from an authorized owner
+/// (`[channels_config] approval_owners`). Being able to chat with the bot does
+/// not make a sender able to approve its shell commands — otherwise any chat
+/// participant could allowlist arbitrary commands for the agent. `deny` is
+/// always honored regardless of sender (denying is safe and lets anyone stop a
+/// pending action).
 pub fn try_handle_reply(
     text: &str,
     security: &SecurityPolicy,
@@ -105,9 +119,10 @@ pub fn try_handle_reply(
         if !names_something_pending {
             return None;
         }
-        if parsed.verb == ReplyVerb::Allow && !can_approve(owners, sender) {
+        if parsed.verb.is_grant() && !can_approve(owners, sender) {
+            let prefix = crate::channels::commands::command_prefix(channel);
             return Some(format!(
-                "You're not authorized to approve `{}`. Ask an owner to reply `/allow {}`.",
+                "You're not authorized to approve `{}`. Ask an owner to reply `{prefix}approve {}`.",
                 parsed.basename, parsed.basename
             ));
         }
@@ -146,20 +161,25 @@ pub fn try_handle_reply(
             let basename = snapshot[0].basename.clone();
             let parsed = ParsedReply {
                 verb: match verb {
-                    BareVerb::Approve => ReplyVerb::Allow,
+                    // A bare verb is a plain yes: it covers the one call that is
+                    // pending and holds nothing.
+                    BareVerb::Approve => ReplyVerb::Once,
                     BareVerb::Deny => ReplyVerb::Deny,
                 },
                 basename: basename.clone(),
                 persist: false,
+                typed_verb: String::new(),
+                typed_flag: None,
             };
-            if parsed.verb == ReplyVerb::Allow && !can_approve(owners, sender) {
+            if parsed.verb.is_grant() && !can_approve(owners, sender) {
+                let prefix = crate::channels::commands::command_prefix(channel);
                 return Some(format!(
-                    "You're not authorized to approve `{basename}`. Ask an owner to reply `/allow {basename}`."
+                    "You're not authorized to approve `{basename}`. Ask an owner to reply `{prefix}approve {basename}`."
                 ));
             }
             handle_parsed(&parsed, security, &pending)
         }
-        _ => Some(ambiguous_pending_message(&snapshot, "allow", false)),
+        _ => Some(ambiguous_pending_message(&snapshot, false, channel)),
     }
 }
 
@@ -184,12 +204,49 @@ struct ParsedReply {
     verb: ReplyVerb,
     basename: String,
     persist: bool,
+    /// The verb token as the owner wrote it, slash included (`/approve`, `yes`,
+    /// `Y`). Empty for a bare verb, which carries no flag to report on.
+    typed_verb: String,
+    /// The persist flag token as the owner wrote it (`--persist`, `-p`), if any.
+    /// On a one-call verb it is dropped rather than honoured, and the reply says
+    /// so, so the owner is not left believing the grant was saved.
+    typed_flag: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+impl ParsedReply {
+    /// What the owner typed to ask for a persistent grant: the flag, or the
+    /// capital `Y` verb, which means persist without any flag. `None` when the
+    /// reply asked for nothing persistent.
+    fn persist_request(&self) -> Option<&str> {
+        match self.typed_flag.as_deref() {
+            Some(flag) => Some(flag),
+            None if self.persist => Some(&self.typed_verb),
+            None => None,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum ReplyVerb {
-    Allow,
+    /// Cover this one call only — `Decision::Once`. Nothing is held anywhere:
+    /// no allowlist entry, no conversation grant, no disk.
+    Once,
+    /// Cover every later call of the basename — `Decision::Session`, or
+    /// `Decision::Persist` when the reply carries the persist flag.
+    Session,
+    /// Refuse — `Decision::Deny`.
     Deny,
+}
+
+impl ReplyVerb {
+    /// Whether this verb grants something.
+    ///
+    /// Both grant kinds — the one-call answer (`approve`, `y`, a bare verb)
+    /// and the session answer (`allow`) — are owner-gated. Only a deny is not:
+    /// stopping a pending action is always safe.
+    fn is_grant(self) -> bool {
+        matches!(self, ReplyVerb::Once | ReplyVerb::Session)
+    }
 }
 
 fn parse_reply(text: &str) -> Option<ParsedReply> {
@@ -203,16 +260,22 @@ fn parse_reply(text: &str) -> Option<ParsedReply> {
 
     let mut tokens = body.split_whitespace();
     let head = tokens.next()?;
+    let typed_verb = if trimmed.starts_with('/') {
+        format!("/{head}")
+    } else {
+        head.to_string()
+    };
     let basename_raw = tokens.next()?;
     // Reject anything beyond `--persist` / `--save` so chatty
     // sentences like "allow brew because it's safe" don't silently
     // toggle the allowlist.
     let trailing: Vec<&str> = tokens.collect();
-    let persist = match trailing.as_slice() {
-        [] => false,
-        ["--persist" | "--save" | "-p" | "persist"] => true,
+    let typed_flag = match trailing.as_slice() {
+        [] => None,
+        [flag @ ("--persist" | "--save" | "-p" | "persist")] => Some((*flag).to_string()),
         _ => return None,
     };
+    let tail_persist = typed_flag.is_some();
 
     // Multi-character verbs are matched case-insensitively: a phone keyboard
     // capitalises the first word, so `Allow brew` matched neither this nor the
@@ -223,12 +286,20 @@ fn parse_reply(text: &str) -> Option<ParsedReply> {
     // `y` means once, so case is load-bearing there.
     let head_lower = head.to_ascii_lowercase();
     let (verb, persist) = match head {
-        "y" if !persist => (ReplyVerb::Allow, false),
-        "Y" if !persist => (ReplyVerb::Allow, true),
-        "n" | "N" if !persist => (ReplyVerb::Deny, false),
+        // A plain yes: one call, nothing held.
+        "y" if !tail_persist => (ReplyVerb::Once, false),
+        // The capital convention: persist.
+        "Y" if !tail_persist => (ReplyVerb::Session, true),
+        "n" | "N" if !tail_persist => (ReplyVerb::Deny, false),
         _ => match head_lower.as_str() {
-            "allow" | "approve" => (ReplyVerb::Allow, persist),
-            "deny" | "reject" => (ReplyVerb::Deny, persist),
+            // The wide grant: the basename is allowed in every chat until the
+            // process restarts.
+            "allow" => (ReplyVerb::Session, tail_persist),
+            // Every other verb that means "yes" covers one call. A persist tail
+            // on one of them is dropped rather than honoured: a one-call grant
+            // cannot be persisted, and the reply says so.
+            "approve" | "approved" | "yes" | "ok" => (ReplyVerb::Once, false),
+            "deny" | "reject" => (ReplyVerb::Deny, tail_persist),
             _ => return None,
         },
     };
@@ -241,6 +312,8 @@ fn parse_reply(text: &str) -> Option<ParsedReply> {
         verb,
         basename: basename.to_string(),
         persist,
+        typed_verb,
+        typed_flag,
     })
 }
 
@@ -250,7 +323,48 @@ fn handle_parsed(
     pending: &PendingApprovals,
 ) -> Option<String> {
     match parsed.verb {
-        ReplyVerb::Allow => {
+        // One call only. The request is resolved and nothing is held: no
+        // allowlist entry, no conversation grant, no disk. The next call of the
+        // same command asks again — which is what "approve" says.
+        ReplyVerb::Once => {
+            // Read BEFORE the resolve: the scope is gone once it is resolved.
+            let request_scope = pending.scope_by_basename(&parsed.basename);
+            let Some(_) = pending.resolve_by_basename(&parsed.basename, Decision::Once) else {
+                return Some(format!(
+                    "No pending approval for `{}` (or more than one queued) — nothing was allowed.",
+                    parsed.basename
+                ));
+            };
+            let persist_note = match parsed.typed_flag.as_deref() {
+                Some(flag) => {
+                    let ignored = format!(
+                        " `{flag}` was ignored: `{}` saves nothing.",
+                        parsed.typed_verb
+                    );
+                    // On the risk gate `/allow <name> --persist` holds for a
+                    // session or a run and is never saved, so it is not offered
+                    // as the way to persist.
+                    if matches!(
+                        request_scope,
+                        Some(SessionScope::MediumRisk | SessionScope::HighRisk)
+                    ) {
+                        ignored
+                    } else {
+                        format!(
+                            "{ignored} To allow `{name}` in every chat and after a restart, reply \
+                             `/allow {name} --persist`.",
+                            name = parsed.basename
+                        )
+                    }
+                }
+                None => String::new(),
+            };
+            Some(format!(
+                "✅ Approved `{}` for one call only — pending approval resolved; the agent will retry.{persist_note}",
+                parsed.basename
+            ))
+        }
+        ReplyVerb::Session => {
             let decision = if parsed.persist {
                 Decision::Persist
             } else {
@@ -275,18 +389,27 @@ fn handle_parsed(
                     parsed.basename
                 ));
             };
+            // The risk gate writes no allowlist entry, so a persistent request
+            // (a `--persist` flag, or the capital `Y`) is not applied there. The
+            // reply names what the owner typed and says so.
+            let risk_gate_persist_note = match parsed.persist_request() {
+                Some(typed) => format!(
+                    " `{typed}` asks for a persistent allow, which the risk gate does not save."
+                ),
+                None => String::new(),
+            };
             match request_scope {
                 // The risk gate: the answer holds for this basename at medium
                 // risk for the rest of the session — the shell tool records that
                 // grant — and it never touches the allowlist.
                 Some(SessionScope::MediumRisk) => Some(format!(
                     "✅ Approved `{}` for this session (medium risk only) — pending approval resolved; \
-                     the agent will retry.",
+                     the agent will retry.{risk_gate_persist_note}",
                     parsed.basename
                 )),
                 // High risk holds nothing beyond this run.
                 Some(SessionScope::HighRisk) => Some(format!(
-                    "✅ Approved `{}` for this run only — pending approval resolved; the agent will retry.",
+                    "✅ Approved `{}` for this run only — pending approval resolved; the agent will retry.{risk_gate_persist_note}",
                     parsed.basename
                 )),
                 // The unallowed-command gate (and every prompt that is not the
@@ -295,13 +418,13 @@ fn handle_parsed(
                     if let Err(e) = security.add_runtime_command(&parsed.basename, parsed.persist) {
                         return Some(format!("Failed to allow `{}`: {e}", parsed.basename));
                     }
-                    let allowlist_scope = if parsed.persist {
-                        "persistent"
+                    let (allowlist_scope, reach) = if parsed.persist {
+                        ("persistent", "allowed in every chat, and after a restart")
                     } else {
-                        "session"
+                        ("session", "allowed in every chat until restart")
                     };
                     Some(format!(
-                        "✅ Added `{}` to the {allowlist_scope} allowlist — pending approval resolved; \
+                        "✅ Added `{}` to the {allowlist_scope} allowlist — {reach}; pending approval resolved; \
                          the agent will retry.",
                         parsed.basename
                     ))
@@ -622,6 +745,7 @@ pub fn try_handle_tool_reply(
                 parsed.verb,
                 sender,
                 owners,
+                channel,
             ));
         }
         // Exact tool basename match keeps the original behavior.
@@ -665,7 +789,7 @@ pub fn try_handle_tool_reply(
             channel,
             reply_target,
         )),
-        _ => Some(ambiguous_pending_message(&pending, "approve", true)),
+        _ => Some(ambiguous_pending_message(&pending, true, channel)),
     }
 }
 
@@ -685,16 +809,20 @@ fn resolve_handle(
     verb: ToolReplyVerb,
     sender: &str,
     owners: &[String],
+    channel: &str,
 ) -> String {
     match verb {
         ToolReplyVerb::Approve => {
             if !can_approve(owners, sender) {
+                let prefix = crate::channels::commands::command_prefix(channel);
                 return format!(
-                    "You're not authorized to approve `{basename}`. Ask an owner to reply `/approve {basename}`."
+                    "You're not authorized to approve `{basename}`. Ask an owner to reply `{prefix}approve {basename}`."
                 );
             }
             match relay.resolve_by_handle(handle, Decision::Once) {
-                Some(_) => format!("✅ Approved `{basename}` — the agent will run it now."),
+                Some(_) => format!(
+                    "✅ Approved `{basename}` for one call only — the agent will run it now."
+                ),
                 None => format!("Request `{handle}` is no longer pending."),
             }
         }
@@ -717,12 +845,15 @@ fn resolve_tool(
     match verb {
         ToolReplyVerb::Approve => {
             if !can_approve(owners, sender) {
+                let prefix = crate::channels::commands::command_prefix(channel);
                 return format!(
-                    "You're not authorized to approve `{tool}`. Ask an owner to reply `/approve {tool}`."
+                    "You're not authorized to approve `{tool}`. Ask an owner to reply `{prefix}approve {tool}`."
                 );
             }
             match relay.resolve_by_basename_in(tool, channel, reply_target, Decision::Once) {
-                Some(_) => format!("✅ Approved `{tool}` — the agent will run it now."),
+                Some(_) => {
+                    format!("✅ Approved `{tool}` for one call only — the agent will run it now.")
+                }
                 None => {
                     format!("Couldn't approve `{tool}` — more than one request is queued for it.")
                 }
@@ -740,6 +871,12 @@ fn resolve_tool(
 /// Build a "which one?" message listing the pending requests so the owner can
 /// name a specific target rather than us guessing.
 ///
+/// The advice is always `approve` (with `/` only where the client can send it):
+/// it answers one call. `/allow` grants every chat until restart, and a
+/// "which one?" prompt is no place to offer that. `channel` is the surface the
+/// owner is reading on; Slack's client swallows a leading `/`, so its advice
+/// is slash-free just like the approval prompt itself.
+///
 /// `named_by_handle` selects the form the owner can actually use to answer:
 /// - `true` (Layer A, the tool-approval relay) — basenames AND short request
 ///   handles, so the reply advertises both forms. The relay resolves both.
@@ -748,8 +885,8 @@ fn resolve_tool(
 ///   owner to "Nothing pending matches `<handle>`" and contradict the list.
 fn ambiguous_pending_message(
     pending: &[PendingRequest],
-    verb: &str,
     named_by_handle: bool,
+    channel: &str,
 ) -> String {
     let names: Vec<String> = pending
         .iter()
@@ -765,10 +902,11 @@ fn ambiguous_pending_message(
             }
         })
         .collect();
+    let prefix = crate::channels::commands::command_prefix(channel);
     let advice = if named_by_handle {
-        format!("Reply `/{verb} <name or handle>` to pick one.")
+        format!("Reply `{prefix}approve <name or handle>` to pick one.")
     } else {
-        format!("Reply `/{verb} <name>` to pick one.")
+        format!("Reply `{prefix}approve <name>` to pick one.")
     };
     format!("Still pending here: {}. {advice}", names.join(", "))
 }
@@ -882,11 +1020,11 @@ fn build_unmatched_ack(
         ack.push_str(" Still answerable in this chat:");
         if !layer_a.is_empty() {
             ack.push('\n');
-            ack.push_str(&ambiguous_pending_message(&layer_a, "approve", true));
+            ack.push_str(&ambiguous_pending_message(&layer_a, true, channel));
         }
         if !layer_b.is_empty() {
             ack.push('\n');
-            ack.push_str(&ambiguous_pending_message(&layer_b, "allow", false));
+            ack.push_str(&ambiguous_pending_message(&layer_b, false, channel));
         }
     }
     ack
@@ -924,10 +1062,10 @@ mod tests {
     /// Wait until `pending` has registered at least `n` requests.
     ///
     /// Replaces `sleep(20ms)` after spawning the producer. A fixed sleep is a
-    /// race: it passes because 20 ms is usually enough on an unloaded runner,
-    /// and the suite survives only because CI forces `--test-threads=1`. This
-    /// polls the registry the test actually depends on, so it is correct at any
-    /// scheduling speed and fails loudly instead of flakily.
+    /// race: it passes only while the machine is unloaded, and offers no
+    /// guarantee once the runner is busy. This polls the registry the test
+    /// actually depends on, so it is correct at any scheduling speed and fails
+    /// loudly instead of flakily.
     async fn await_pending(pending: &Arc<PendingApprovals>, n: usize) {
         for _ in 0..500 {
             if pending.list().len() >= n {
@@ -955,7 +1093,7 @@ mod tests {
     #[test]
     fn parse_slash_allow_basic() {
         let p = parse_reply("/allow brew").unwrap();
-        assert_eq!(p.verb, ReplyVerb::Allow);
+        assert_eq!(p.verb, ReplyVerb::Session);
         assert_eq!(p.basename, "brew");
         assert!(!p.persist);
     }
@@ -963,7 +1101,7 @@ mod tests {
     #[test]
     fn parse_slashless_works_for_chat_channels() {
         let p = parse_reply("allow brew").unwrap();
-        assert_eq!(p.verb, ReplyVerb::Allow);
+        assert_eq!(p.verb, ReplyVerb::Session);
     }
 
     #[test]
@@ -979,12 +1117,43 @@ mod tests {
     #[test]
     fn parse_short_forms() {
         let p = parse_reply("y brew").unwrap();
-        assert_eq!(p.verb, ReplyVerb::Allow);
+        assert_eq!(p.verb, ReplyVerb::Once);
         assert!(!p.persist);
         let p = parse_reply("Y brew").unwrap();
+        assert_eq!(p.verb, ReplyVerb::Session);
         assert!(p.persist);
         let p = parse_reply("n brew").unwrap();
         assert_eq!(p.verb, ReplyVerb::Deny);
+    }
+
+    /// Every verb that means "yes" covers one call; only `allow` widens the
+    /// grant to the session.
+    #[test]
+    fn parse_yes_verbs_cover_one_call_and_only_allow_widens() {
+        for verb in [
+            "/approve brew",
+            "approve brew",
+            "Approved brew",
+            "/approved brew",
+            "/yes brew",
+            "yes brew",
+            "/ok brew",
+            "y brew",
+        ] {
+            let p = parse_reply(verb).unwrap_or_else(|| panic!("recognised: {verb}"));
+            assert_eq!(p.verb, ReplyVerb::Once, "verb={verb}");
+            assert!(!p.persist, "verb={verb}");
+        }
+        for verb in ["/allow brew", "allow brew", "Allow brew"] {
+            let p = parse_reply(verb).unwrap_or_else(|| panic!("recognised: {verb}"));
+            assert_eq!(p.verb, ReplyVerb::Session, "verb={verb}");
+            assert!(!p.persist, "verb={verb}");
+        }
+        // A persist tail on a one-call verb is dropped rather than honoured: a
+        // one-call grant cannot be persisted.
+        let p = parse_reply("/approve brew --persist").unwrap();
+        assert_eq!(p.verb, ReplyVerb::Once);
+        assert!(!p.persist);
     }
 
     #[test]
@@ -1080,6 +1249,10 @@ mod tests {
         )
         .expect("recognised");
         assert!(ack.contains("session"), "{ack}");
+        assert!(
+            ack.contains("allowed in every chat until restart"),
+            "the reply must name the scope of the grant: {ack}"
+        );
 
         let result = call.await.unwrap();
         assert!(result.success, "the allowed command must run: {result:?}");
@@ -1092,47 +1265,276 @@ mod tests {
         );
     }
 
-    /// The channel's Layer A `/approve` answer is a `Once`: it covers that one
-    /// tool call and grants no runtime command.
+    /// A channel's Layer B `/approve` answer covers ONE call: the command
+    /// runs once, nothing is held anywhere, and the next identical call asks
+    /// again.
+    ///
+    /// `approve` used to be the same verb as `allow`, so it wrote the basename
+    /// onto the runtime allowlist and every later call of that command ran
+    /// unasked. This drives a real [`crate::tools::ShellTool`] so the grant is
+    /// proved where it is spent — the command gate — and not only in the
+    /// relay's own bookkeeping.
     #[tokio::test]
-    async fn a_channel_approve_answer_grants_no_runtime_command() {
-        let security = supervised_only_echo();
-        let relay = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
-        let task = tokio::spawn({
-            let relay = relay.clone();
+    async fn a_channel_approve_answer_covers_one_call_and_asks_again_next_time() {
+        use crate::runtime::NativeRuntime;
+        use crate::tools::traits::Tool;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let security = supervised_policy(dir.path());
+        let pending = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
+        security.set_pending(pending.clone());
+
+        // ── The first call asks; the owner's `/approve` answers it.
+        let call = tokio::spawn({
+            let security = Arc::clone(&security);
             async move {
-                relay
-                    .request_decision_in_outcome(
-                        uuid::Uuid::new_v4(),
-                        "shell",
-                        "true",
-                        "telegram",
-                        "chat-1",
-                    )
+                crate::tools::ShellTool::new(security, Arc::new(NativeRuntime::new()))
+                    .execute(serde_json::json!({ "command": "true" }))
                     .await
-                    .decision
+                    .expect("the command should return a result")
             }
         });
-        await_pending(&relay, 1).await;
+        await_pending(&pending, 1).await;
 
         let owners = vec!["owner1".to_string()];
-        let ack = try_handle_tool_reply(
-            "/approve shell",
-            &relay,
+        let ack = try_handle_reply(
+            "/approve true",
+            &security,
             "owner1",
             &owners,
             "telegram",
             "chat-1",
         )
         .expect("recognised");
-        assert!(ack.contains("shell"), "{ack}");
+        assert!(
+            ack.contains("one call only"),
+            "the reply must say what the answer covers: {ack}"
+        );
 
+        // ── The command runs, and the grant is not held anywhere.
+        let result = call.await.unwrap();
+        assert!(result.success, "the approved command must run: {result:?}");
+        assert!(
+            security.runtime_allowlist_snapshot().is_empty(),
+            "a one-call answer grants no command: {:?}",
+            security.runtime_allowlist_snapshot()
+        );
+
+        // ── The second, identical call asks again: nothing was held.
+        let call = tokio::spawn({
+            let security = Arc::clone(&security);
+            async move {
+                crate::tools::ShellTool::new(security, Arc::new(NativeRuntime::new()))
+                    .execute(serde_json::json!({ "command": "true" }))
+                    .await
+                    .expect("the command should return a result")
+            }
+        });
+        await_pending(&pending, 1).await;
+        assert_eq!(
+            pending.list().len(),
+            1,
+            "the second call must ask again — the one-call grant held nothing"
+        );
+
+        // The owner denies, so the second call ends without running.
+        let ack = try_handle_reply(
+            "/deny true",
+            &security,
+            "owner1",
+            &owners,
+            "telegram",
+            "chat-1",
+        )
+        .expect("recognised");
+        assert!(ack.contains("Denied"), "{ack}");
+        let result = call.await.unwrap();
+        assert!(!result.success, "a denied command must not run: {result:?}");
+    }
+
+    /// The distinction the split exists for: the same pending request, answered
+    /// two ways, grants two different things.
+    ///
+    /// `/approve <basename>` covers that one call and holds nothing;
+    /// `/allow <basename>` allows the basename in every chat until the process
+    /// restarts. `/allow <basename> --persist` and `Y <basename>` are the
+    /// persist variants of the same session grant.
+    #[tokio::test]
+    async fn an_approve_answer_covers_one_call_while_an_allow_answer_grants_the_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let security = Arc::new(SecurityPolicy::from_config_with_policy_dir(
+            &crate::config::AutonomyConfig {
+                level: crate::security::AutonomyLevel::Supervised,
+                always_ask: vec![],
+                auto_approve: vec![],
+                ..crate::config::AutonomyConfig::default()
+            },
+            dir.path(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let pending = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
+        security.set_pending(pending.clone());
+        let owners = vec!["owner1".to_string()];
+
+        // `/approve brew` → Once, nothing held.
+        let p2 = pending.clone();
+        let task =
+            tokio::spawn(async move { p2.request_decision("brew", "brew --version", "t").await });
+        await_pending(&pending, 1).await;
+        let ack = try_handle_reply(
+            "/approve brew",
+            &security,
+            "owner1",
+            &owners,
+            "telegram",
+            "chat-1",
+        )
+        .expect("recognised");
+        assert!(ack.contains("one call only"), "{ack}");
         assert_eq!(task.await.unwrap(), Decision::Once);
         assert!(
             security.runtime_allowlist_snapshot().is_empty(),
-            "a channel /approve covers one call and grants no runtime command: {:?}",
+            "a one-call answer holds nothing: {:?}",
             security.runtime_allowlist_snapshot()
         );
+
+        // `/allow brew` → Session, on the runtime allowlist.
+        let p2 = pending.clone();
+        let task =
+            tokio::spawn(async move { p2.request_decision("brew", "brew --version", "t").await });
+        await_pending(&pending, 1).await;
+        let ack = try_handle_reply(
+            "/allow brew",
+            &security,
+            "owner1",
+            &owners,
+            "telegram",
+            "chat-1",
+        )
+        .expect("recognised");
+        assert!(ack.contains("session"), "{ack}");
+        assert_eq!(task.await.unwrap(), Decision::Session);
+        assert!(security
+            .runtime_allowlist_snapshot()
+            .contains(&"brew".to_string()));
+
+        // `/allow brew --persist` → Persist.
+        let p2 = pending.clone();
+        let task =
+            tokio::spawn(async move { p2.request_decision("brew", "brew --version", "t").await });
+        await_pending(&pending, 1).await;
+        try_handle_reply(
+            "/allow brew --persist",
+            &security,
+            "owner1",
+            &owners,
+            "telegram",
+            "chat-1",
+        )
+        .expect("recognised");
+        assert_eq!(task.await.unwrap(), Decision::Persist);
+
+        // `Y brew` → Persist.
+        let p2 = pending.clone();
+        let task =
+            tokio::spawn(async move { p2.request_decision("brew", "brew --version", "t").await });
+        await_pending(&pending, 1).await;
+        try_handle_reply("Y brew", &security, "owner1", &owners, "telegram", "chat-1")
+            .expect("recognised");
+        assert_eq!(task.await.unwrap(), Decision::Persist);
+    }
+
+    /// A bare verb is a plain yes: it covers the one call that is pending and
+    /// holds nothing.
+    #[tokio::test]
+    async fn a_bare_verb_covers_one_call_and_writes_no_allowlist_entry() {
+        let security = supervised_only_echo();
+        let pending = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
+        security.set_pending(pending.clone());
+        let p2 = pending.clone();
+        let task = tokio::spawn(async move {
+            p2.request_decision_in(
+                uuid::Uuid::new_v4(),
+                "brew",
+                "brew --version",
+                "telegram",
+                "chat-1",
+            )
+            .await
+        });
+        await_pending(&pending, 1).await;
+
+        let owners = vec!["owner1".to_string()];
+        let ack = try_handle_reply("ok", &security, "owner1", &owners, "telegram", "chat-1")
+            .expect("recognised");
+        assert!(ack.contains("one call only"), "{ack}");
+        assert_eq!(task.await.unwrap(), Decision::Once);
+        assert!(
+            security.runtime_allowlist_snapshot().is_empty(),
+            "a bare verb holds nothing: {:?}",
+            security.runtime_allowlist_snapshot()
+        );
+    }
+
+    /// Both kinds of grant stay owner-gated: a one-call answer and a session
+    /// answer are each refused from a stranger, and neither resolves the
+    /// request nor writes an allowlist entry. Denying stays ungated — stopping
+    /// a pending action is always safe.
+    #[tokio::test]
+    async fn a_grant_from_a_stranger_is_refused_for_one_call_and_for_the_session() {
+        let security = supervised_only_echo();
+        let pending = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
+        security.set_pending(pending.clone());
+        let p2 = pending.clone();
+        let task =
+            tokio::spawn(async move { p2.request_decision("brew", "brew --version", "t").await });
+        await_pending(&pending, 1).await;
+
+        let owners = vec!["owner1".to_string()];
+
+        // A one-call grant from a stranger.
+        let ack = try_handle_reply(
+            "/approve brew",
+            &security,
+            "stranger",
+            &owners,
+            "telegram",
+            "chat-1",
+        )
+        .expect("recognised");
+        assert!(ack.contains("not authorized"), "{ack}");
+        assert_eq!(pending.list().len(), 1, "the request stays pending");
+
+        // A session grant from a stranger.
+        let ack = try_handle_reply(
+            "/allow brew",
+            &security,
+            "stranger",
+            &owners,
+            "telegram",
+            "chat-1",
+        )
+        .expect("recognised");
+        assert!(ack.contains("not authorized"), "{ack}");
+        assert_eq!(pending.list().len(), 1, "the request stays pending");
+        assert!(
+            security.runtime_allowlist_snapshot().is_empty(),
+            "a refused grant writes no allowlist entry: {:?}",
+            security.runtime_allowlist_snapshot()
+        );
+
+        // The owner can still answer it.
+        let ack = try_handle_reply(
+            "/approve brew",
+            &security,
+            "owner1",
+            &owners,
+            "telegram",
+            "chat-1",
+        )
+        .expect("recognised");
+        assert!(ack.contains("one call only"), "{ack}");
+        assert_eq!(task.await.unwrap(), Decision::Once);
     }
 
     /// A risk-gate answer holds for the session at medium risk. It must not
@@ -1386,6 +1788,57 @@ mod tests {
         )
         .expect("recognised");
         assert!(ack.contains("Approved"), "{ack}");
+        assert_eq!(task.await.unwrap(), Decision::Once);
+    }
+
+    /// A tool approval covers one call, and the reply says so on both ways of
+    /// naming the request: by tool name and by handle.
+    #[tokio::test]
+    async fn tool_approve_reply_names_one_call_only() {
+        let relay = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
+        let owners = vec!["owner1".to_string()];
+
+        let r = relay.clone();
+        let task = tokio::spawn(async move {
+            r.request_decision_in(
+                uuid::Uuid::new_v4(),
+                "web_search",
+                "query: rust",
+                "telegram",
+                "chat-1",
+            )
+            .await
+        });
+        await_pending(&relay, 1).await;
+        let ack = try_handle_tool_reply(
+            "/approve web_search",
+            &relay,
+            "owner1",
+            &owners,
+            "telegram",
+            "chat-1",
+        )
+        .expect("recognised");
+        assert!(ack.contains("`web_search` for one call only"), "{ack}");
+        assert_eq!(task.await.unwrap(), Decision::Once);
+
+        let id = uuid::Uuid::new_v4();
+        let r = relay.clone();
+        let task = tokio::spawn(async move {
+            r.request_decision_in(id, "web_search", "query: rust", "telegram", "chat-1")
+                .await
+        });
+        await_pending(&relay, 1).await;
+        let ack = try_handle_tool_reply(
+            &format!("/approve {}", PendingApprovals::handle_for(id)),
+            &relay,
+            "owner1",
+            &owners,
+            "telegram",
+            "chat-1",
+        )
+        .expect("recognised");
+        assert!(ack.contains("`web_search` for one call only"), "{ack}");
         assert_eq!(task.await.unwrap(), Decision::Once);
     }
 
@@ -1743,7 +2196,7 @@ mod tests {
     #[test]
     fn capitalised_verbs_are_recognised_but_case_still_selects_persistence() {
         let allow = parse_reply("Allow brew").expect("Allow is a verb");
-        assert_eq!(allow.verb, ReplyVerb::Allow);
+        assert_eq!(allow.verb, ReplyVerb::Session);
         assert!(!allow.persist);
 
         assert_eq!(
@@ -2009,7 +2462,10 @@ mod tests {
         // carries no originating message, so it has no chat to be answered from.
         // Naming the command is therefore how it is answered; a bare `ok` is
         // covered by `bare_verb_does_not_resolve_an_unscoped_shell_request`.
-        for verb in ["/allow brew", "allow brew", "Allow brew", "y brew"] {
+        //
+        // `y brew` is NOT in this list: `y` is a plain yes and covers one call
+        // only — see `a_single_char_yes_covers_one_call_and_writes_no_allowlist_entry`.
+        for verb in ["/allow brew", "allow brew", "Allow brew"] {
             let security = supervised_only_echo();
             let pending = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
             security.set_pending(pending.clone());
@@ -2029,6 +2485,31 @@ mod tests {
                 .runtime_allowlist_snapshot()
                 .contains(&"brew".to_string()));
         }
+    }
+
+    /// The single-char shortcut `y` is a plain yes: it covers the one call
+    /// that is pending and holds nothing — the same as `approve`, and not the
+    /// same as `allow`.
+    #[tokio::test]
+    async fn a_single_char_yes_covers_one_call_and_writes_no_allowlist_entry() {
+        let security = supervised_only_echo();
+        let pending = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
+        security.set_pending(pending.clone());
+        let p2 = pending.clone();
+        let task =
+            tokio::spawn(async move { p2.request_decision("brew", "brew --version", "t").await });
+        await_pending(&pending, 1).await;
+
+        let owners = vec!["owner1".to_string()];
+        let ack = try_handle_reply("y brew", &security, "owner1", &owners, "telegram", "chat-1")
+            .expect("recognised");
+        assert!(ack.contains("one call only"), "{ack}");
+        assert_eq!(task.await.unwrap(), Decision::Once);
+        assert!(
+            security.runtime_allowlist_snapshot().is_empty(),
+            "a one-call answer holds nothing: {:?}",
+            security.runtime_allowlist_snapshot()
+        );
     }
 
     /// A shell approval raised by a channel turn now names the chat it came
@@ -2070,11 +2551,13 @@ mod tests {
 
         let ack = try_handle_reply("ok", &security, "owner1", &owners, "telegram", "chat-1")
             .expect("a bare verb in the originating chat is recognised");
-        assert!(ack.contains("session"), "ack={ack}");
-        assert_eq!(task.await.unwrap(), Decision::Session);
-        assert!(security
-            .runtime_allowlist_snapshot()
-            .contains(&"brew".to_string()));
+        assert!(ack.contains("one call only"), "ack={ack}");
+        assert_eq!(task.await.unwrap(), Decision::Once);
+        assert!(
+            security.runtime_allowlist_snapshot().is_empty(),
+            "a bare verb holds nothing: {:?}",
+            security.runtime_allowlist_snapshot()
+        );
     }
 
     /// The mechanism the test above depends on: the dispatch loop sets the
@@ -2191,6 +2674,403 @@ mod tests {
         pending.resolve_by_basename("npm", Decision::Deny);
         let _ = t1.await;
         let _ = t2.await;
+    }
+
+    /// A bare `yes` is a one-call answer, so the list of requests it could not
+    /// pick between points at `/approve`. Pointing at `/allow` sent the owner to
+    /// a grant that holds in every chat until restart, for a reply that only
+    /// asked which request was meant.
+    #[tokio::test]
+    async fn bare_yes_with_two_shell_pending_points_at_approve_not_allow() {
+        let security = supervised_only_echo();
+        let pending = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
+        security.set_pending(pending.clone());
+        let p1 = pending.clone();
+        let p2 = pending.clone();
+        let t1 = tokio::spawn(async move {
+            p1.request_decision_in(uuid::Uuid::new_v4(), "brew", "brew", "telegram", "chat-1")
+                .await
+        });
+        let t2 = tokio::spawn(async move {
+            p2.request_decision_in(uuid::Uuid::new_v4(), "npm", "npm i", "telegram", "chat-1")
+                .await
+        });
+        await_pending(&pending, 2).await;
+
+        let owners = vec!["owner1".to_string()];
+        let ack = try_handle_reply("yes", &security, "owner1", &owners, "telegram", "chat-1")
+            .expect("consumed");
+        assert!(ack.contains("`/approve <name>`"), "{ack}");
+        assert!(!ack.contains("/allow"), "{ack}");
+        assert_eq!(pending.list().len(), 2, "nothing was resolved");
+
+        pending.resolve_by_basename("brew", Decision::Deny);
+        pending.resolve_by_basename("npm", Decision::Deny);
+        let _ = t1.await;
+        let _ = t2.await;
+    }
+
+    /// Slack's client swallows a leading `/`, and its own approval prompt
+    /// already says `approve <name>`. The "which one?" hint must use the same
+    /// sendable form; other channels keep `/approve`.
+    #[tokio::test]
+    async fn slack_ambiguity_hint_names_the_slashless_approve_reply() {
+        let security = supervised_only_echo();
+        let pending = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
+        security.set_pending(pending.clone());
+        let p1 = pending.clone();
+        let p2 = pending.clone();
+        let t1 = tokio::spawn(async move {
+            p1.request_decision_in(uuid::Uuid::new_v4(), "brew", "brew", "slack", "chat-1")
+                .await
+        });
+        let t2 = tokio::spawn(async move {
+            p2.request_decision_in(uuid::Uuid::new_v4(), "npm", "npm i", "slack", "chat-1")
+                .await
+        });
+        await_pending(&pending, 2).await;
+
+        let owners = vec!["owner1".to_string()];
+        let ack = try_handle_reply("yes", &security, "owner1", &owners, "slack", "chat-1")
+            .expect("consumed");
+        assert!(ack.contains("`approve <name>`"), "{ack}");
+        assert!(!ack.contains("/approve"), "Slack cannot send that: {ack}");
+
+        // Control: the same two requests on Telegram still say `/approve`.
+        let telegram_security = supervised_only_echo();
+        let telegram_pending = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
+        telegram_security.set_pending(telegram_pending.clone());
+        let p1 = telegram_pending.clone();
+        let p2 = telegram_pending.clone();
+        let t3 = tokio::spawn(async move {
+            p1.request_decision_in(uuid::Uuid::new_v4(), "brew", "brew", "telegram", "chat-1")
+                .await
+        });
+        let t4 = tokio::spawn(async move {
+            p2.request_decision_in(uuid::Uuid::new_v4(), "npm", "npm i", "telegram", "chat-1")
+                .await
+        });
+        await_pending(&telegram_pending, 2).await;
+        let tg_ack = try_handle_reply(
+            "yes",
+            &telegram_security,
+            "owner1",
+            &owners,
+            "telegram",
+            "chat-1",
+        )
+        .expect("consumed");
+        assert!(tg_ack.contains("`/approve <name>`"), "{tg_ack}");
+
+        pending.resolve_by_basename("brew", Decision::Deny);
+        pending.resolve_by_basename("npm", Decision::Deny);
+        telegram_pending.resolve_by_basename("brew", Decision::Deny);
+        telegram_pending.resolve_by_basename("npm", Decision::Deny);
+        let _ = t1.await;
+        let _ = t2.await;
+        let _ = t3.await;
+        let _ = t4.await;
+    }
+
+    /// A non-owner who typed `/allow brew` is told to ask an owner for the
+    /// narrowest answer, `/approve brew`, not for the every-chat grant.
+    #[tokio::test]
+    async fn targeted_reply_from_non_owner_points_at_approve_not_allow() {
+        let security = supervised_only_echo();
+        let pending = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
+        security.set_pending(pending.clone());
+        let p = pending.clone();
+        let task = tokio::spawn(async move {
+            p.request_decision("brew", "brew --version", "telegram")
+                .await
+        });
+        await_pending(&pending, 1).await;
+
+        let owners = vec!["owner1".to_string()];
+        let ack = try_handle_reply(
+            "/allow brew",
+            &security,
+            "stranger",
+            &owners,
+            "telegram",
+            "chat-1",
+        )
+        .expect("recognised");
+        assert!(ack.contains("not authorized"), "{ack}");
+        assert!(ack.contains("`/approve brew`"), "{ack}");
+        assert!(!ack.contains("/allow"), "{ack}");
+
+        pending.resolve_by_basename("brew", Decision::Deny);
+        let _ = task.await;
+    }
+
+    /// The same refusal on the bare-verb path: a non-owner's `yes` with one
+    /// request pending in the chat names `/approve`, not `/allow`.
+    #[tokio::test]
+    async fn bare_yes_from_non_owner_points_at_approve_not_allow() {
+        let security = supervised_only_echo();
+        let pending = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
+        security.set_pending(pending.clone());
+        let p = pending.clone();
+        let task = tokio::spawn(async move {
+            p.request_decision_in(uuid::Uuid::new_v4(), "brew", "brew", "telegram", "chat-1")
+                .await
+        });
+        await_pending(&pending, 1).await;
+
+        let owners = vec!["owner1".to_string()];
+        let ack = try_handle_reply("yes", &security, "stranger", &owners, "telegram", "chat-1")
+            .expect("recognised");
+        assert!(ack.contains("not authorized"), "{ack}");
+        assert!(ack.contains("`/approve brew`"), "{ack}");
+        assert!(!ack.contains("/allow"), "{ack}");
+        assert_eq!(pending.list().len(), 1, "the request stays open");
+
+        pending.resolve_by_basename("brew", Decision::Deny);
+        let _ = task.await;
+    }
+
+    /// `/approve X --persist` covers one call and holds nothing. The reply says
+    /// the flag was ignored and names `/allow X --persist` with what that grants.
+    /// A plain `/approve X` has nothing to report.
+    #[tokio::test]
+    async fn approve_with_persist_tail_says_the_flag_was_ignored() {
+        let security = supervised_only_echo();
+        let pending = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
+        security.set_pending(pending.clone());
+        let owners = vec!["owner1".to_string()];
+
+        let p = pending.clone();
+        let task = tokio::spawn(async move {
+            p.request_decision("brew", "brew --version", "telegram")
+                .await
+        });
+        await_pending(&pending, 1).await;
+        let ack = try_handle_reply(
+            "/approve brew --persist",
+            &security,
+            "owner1",
+            &owners,
+            "telegram",
+            "chat-1",
+        )
+        .expect("recognised");
+        assert!(ack.contains("for one call only"), "{ack}");
+        assert!(ack.contains("`--persist` was ignored"), "{ack}");
+        assert!(ack.contains("`/allow brew --persist`"), "{ack}");
+        assert!(ack.contains("after a restart"), "{ack}");
+        assert_eq!(task.await.unwrap(), Decision::Once);
+        assert!(
+            !security
+                .runtime_allowlist_snapshot()
+                .contains(&"brew".to_string()),
+            "a one-call answer holds nothing"
+        );
+
+        let p = pending.clone();
+        let task = tokio::spawn(async move {
+            p.request_decision("brew", "brew --version", "telegram")
+                .await
+        });
+        await_pending(&pending, 1).await;
+        let ack = try_handle_reply(
+            "/approve brew",
+            &security,
+            "owner1",
+            &owners,
+            "telegram",
+            "chat-1",
+        )
+        .expect("recognised");
+        assert!(ack.contains("for one call only"), "{ack}");
+        assert!(!ack.contains("--persist"), "{ack}");
+        assert_eq!(task.await.unwrap(), Decision::Once);
+    }
+
+    /// The ignored-flag note names the verb the owner typed. `yes brew
+    /// --persist` must not tell the owner that `/approve` saves nothing.
+    #[tokio::test]
+    async fn yes_with_persist_tail_names_the_typed_verb_not_approve() {
+        let security = supervised_only_echo();
+        let pending = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
+        security.set_pending(pending.clone());
+        let owners = vec!["owner1".to_string()];
+
+        let p = pending.clone();
+        let task = tokio::spawn(async move {
+            p.request_decision("brew", "brew --version", "telegram")
+                .await
+        });
+        await_pending(&pending, 1).await;
+        let ack = try_handle_reply(
+            "yes brew --persist",
+            &security,
+            "owner1",
+            &owners,
+            "telegram",
+            "chat-1",
+        )
+        .expect("recognised");
+        assert!(ack.contains("`--persist` was ignored"), "{ack}");
+        assert!(ack.contains("`yes` saves nothing"), "{ack}");
+        assert!(
+            !ack.contains("`/approve` saves nothing"),
+            "the note must not name a verb the owner did not type: {ack}"
+        );
+        assert_eq!(task.await.unwrap(), Decision::Once);
+    }
+
+    /// Reply to one pending risk-gate request in `scope` and return the reply
+    /// text and the decision the producer received.
+    async fn answer_risk_gate_request(
+        scope: crate::security::SessionScope,
+        reply: &str,
+    ) -> (String, Decision) {
+        let security = supervised_only_echo();
+        let pending = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
+        security.set_pending(pending.clone());
+        let owners = vec!["owner1".to_string()];
+
+        let p = pending.clone();
+        let task = tokio::spawn(async move {
+            p.request_decision_in_scope(
+                uuid::Uuid::new_v4(),
+                "brew",
+                "brew install probe",
+                "telegram",
+                String::new(),
+                scope,
+            )
+            .await
+        });
+        await_pending(&pending, 1).await;
+        let ack = try_handle_reply(reply, &security, "owner1", &owners, "telegram", "chat-1")
+            .expect("recognised");
+        (ack, task.await.unwrap())
+    }
+
+    /// The risk gate saves no allowlist entry, so a `--persist` tail on
+    /// `/allow` is not applied. The reply names the flag the owner typed and
+    /// says the gate does not save it.
+    #[tokio::test]
+    async fn risk_gate_allow_with_persist_tail_says_persistence_was_not_applied() {
+        for (scope, holds) in [
+            (
+                crate::security::SessionScope::MediumRisk,
+                "medium risk only",
+            ),
+            (crate::security::SessionScope::HighRisk, "this run only"),
+        ] {
+            let (ack, decision) = answer_risk_gate_request(scope, "/allow brew --persist").await;
+            assert!(ack.contains(holds), "the scope reply stays: {ack}");
+            assert!(
+                ack.contains(
+                    "`--persist` asks for a persistent allow, which the risk gate does not save"
+                ),
+                "{ack}"
+            );
+            assert_eq!(decision, Decision::Persist);
+        }
+    }
+
+    /// `Y` means persist although the owner typed no flag. The risk gate note
+    /// names `Y`, because that is what the owner typed.
+    #[tokio::test]
+    async fn risk_gate_capital_y_says_persistence_was_not_applied() {
+        let (ack, decision) =
+            answer_risk_gate_request(crate::security::SessionScope::MediumRisk, "Y brew").await;
+        assert!(ack.contains("medium risk only"), "{ack}");
+        assert!(
+            ack.contains("`Y` asks for a persistent allow, which the risk gate does not save"),
+            "{ack}"
+        );
+        assert!(!ack.contains("--persist"), "no flag was typed: {ack}");
+        assert_eq!(decision, Decision::Persist);
+    }
+
+    /// A risk-gate answer that asked for nothing persistent carries no note.
+    #[tokio::test]
+    async fn risk_gate_plain_allow_carries_no_persistence_note() {
+        let (ack, decision) =
+            answer_risk_gate_request(crate::security::SessionScope::MediumRisk, "/allow brew")
+                .await;
+        assert!(!ack.contains("persistent"), "{ack}");
+        assert_eq!(decision, Decision::Session);
+    }
+
+    /// Reply to one pending unallowed-command request and return the reply
+    /// text and the decision the producer received.
+    async fn answer_shell_gate_request(reply: &str) -> (String, Decision) {
+        let security = supervised_only_echo();
+        let pending = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
+        security.set_pending(pending.clone());
+        let owners = vec!["owner1".to_string()];
+
+        let p = pending.clone();
+        let task = tokio::spawn(async move {
+            p.request_decision("brew", "brew --version", "telegram")
+                .await
+        });
+        await_pending(&pending, 1).await;
+        let ack = try_handle_reply(reply, &security, "owner1", &owners, "telegram", "chat-1")
+            .expect("recognised");
+        (ack, task.await.unwrap())
+    }
+
+    /// The ignored-flag note quotes the flag and the verb exactly as typed,
+    /// not a fixed `--persist` or `/approve`.
+    #[tokio::test]
+    async fn one_call_note_quotes_the_flag_and_verb_as_typed() {
+        for (reply, note) in [
+            ("ok brew -p", "`-p` was ignored: `ok` saves nothing"),
+            (
+                "/Approve brew --save",
+                "`--save` was ignored: `/Approve` saves nothing",
+            ),
+            (
+                "/ yes brew --persist",
+                "`--persist` was ignored: `/yes` saves nothing",
+            ),
+        ] {
+            let (ack, decision) = answer_shell_gate_request(reply).await;
+            assert!(ack.contains(note), "{reply:?} must say {note:?}: {ack}");
+            assert_eq!(decision, Decision::Once);
+        }
+    }
+
+    /// On the risk gate `/allow <name> --persist` grants a session or a run,
+    /// never a persistent allow, so a one-call reply must not suggest it as the
+    /// way to persist. The reply still says what was ignored.
+    #[tokio::test]
+    async fn risk_gate_one_call_reply_does_not_suggest_a_persistent_allow() {
+        for scope in [
+            crate::security::SessionScope::MediumRisk,
+            crate::security::SessionScope::HighRisk,
+        ] {
+            let (ack, decision) = answer_risk_gate_request(scope, "yes brew --persist").await;
+            assert!(
+                ack.contains("`--persist` was ignored: `yes` saves nothing"),
+                "{ack}"
+            );
+            assert!(!ack.contains("/allow brew --persist"), "{ack}");
+            assert!(!ack.contains("after a restart"), "{ack}");
+            assert_eq!(decision, Decision::Once);
+        }
+    }
+
+    /// The risk-gate note quotes the typed flag and the typed verb, including a
+    /// slash and a flag other than `--persist`.
+    #[tokio::test]
+    async fn risk_gate_persistence_note_quotes_what_was_typed() {
+        for (reply, note) in [
+            ("/allow brew -p", "`-p` asks for a persistent allow"),
+            ("/ Y brew", "`/Y` asks for a persistent allow"),
+        ] {
+            let (ack, decision) =
+                answer_risk_gate_request(crate::security::SessionScope::MediumRisk, reply).await;
+            assert!(ack.contains(note), "{reply:?} must say {note:?}: {ack}");
+            assert_eq!(decision, Decision::Persist);
+        }
     }
 
     #[tokio::test]
@@ -2802,8 +3682,8 @@ mod tests {
             "y brew", &layer_a, &security, "owner1", &owners, "telegram", "chat-1",
         )
         .expect("Layer B resolves its own basename");
-        assert!(ack.contains("session"), "{ack}");
-        assert_eq!(task.await.unwrap(), Decision::Session);
+        assert!(ack.contains("brew"), "{ack}");
+        assert_eq!(task.await.unwrap(), Decision::Once);
     }
 
     /// Same single-pending state, but the token doesn't match the command:
@@ -2920,8 +3800,8 @@ mod tests {
             "chat-1",
         )
         .expect("Layer B resolves its own basename");
-        assert!(ack.contains("session"), "{ack}");
-        assert_eq!(tb.await.unwrap(), Decision::Session);
+        assert!(ack.contains("one call only"), "{ack}");
+        assert_eq!(tb.await.unwrap(), Decision::Once);
         assert_eq!(layer_a.list().len(), 1, "the Layer A request stays pending");
 
         // Cleanup.
@@ -3018,6 +3898,36 @@ mod tests {
         let ack = try_unmatched_approval_reply("/deny", &relay, &security, "telegram", "chat-1")
             .expect("slash-prefixed bare deny is command form");
         assert!(ack.contains("Nothing pending matches `deny`"), "{ack}");
+    }
+
+    /// The unmatched-reply answer lists a Layer B request under `/approve`, the
+    /// one-call verb, and never offers `/allow`, which grants every chat until
+    /// restart.
+    #[tokio::test]
+    async fn unmatched_ack_lists_shell_requests_under_approve_not_allow() {
+        let relay = PendingApprovals::new(Some(Duration::from_secs(10)));
+        let security = supervised_only_echo();
+        let pending = Arc::new(PendingApprovals::new(Some(Duration::from_secs(10))));
+        security.set_pending(pending.clone());
+        let p = pending.clone();
+        let task = tokio::spawn(async move {
+            p.request_decision_in(uuid::Uuid::new_v4(), "brew", "brew", "telegram", "chat-1")
+                .await
+        });
+        await_pending(&pending, 1).await;
+
+        let ack =
+            try_unmatched_approval_reply("/approve zzz", &relay, &security, "telegram", "chat-1")
+                .expect("command form is answered");
+        assert!(ack.contains("`brew`"), "{ack}");
+        assert!(
+            ack.contains("Reply `/approve <name>` to pick one."),
+            "{ack}"
+        );
+        assert!(!ack.contains("/allow"), "{ack}");
+
+        pending.resolve_by_basename("brew", Decision::Deny);
+        let _ = task.await;
     }
 
     /// The ambiguous list now names the handles alongside the basenames, so

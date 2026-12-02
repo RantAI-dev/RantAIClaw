@@ -1,4 +1,6 @@
 use super::local_refusal::is_local_refusal;
+use super::provider_auth::{without_userinfo_and_query, ProviderAuthError};
+use super::provider_key_missing::provider_key_missing;
 use super::traits::{
     ChatMessage, ChatRequest, ChatResponse, StreamChunk, StreamOptions, StreamResult,
 };
@@ -31,24 +33,17 @@ fn is_non_retryable(err: &anyhow::Error) -> bool {
         return true;
     }
 
+    // A provider with no key configured has nothing a retry can supply either.
+    if provider_key_missing(err).is_some() {
+        return true;
+    }
+
     // 4xx errors are generally non-retryable (bad request, auth failure, etc.),
     // except 429 (rate-limit — transient) and 408 (timeout — worth retrying).
-    if let Some(reqwest_err) = err.downcast_ref::<reqwest::Error>() {
-        if let Some(status) = reqwest_err.status() {
-            let code = status.as_u16();
-            return status.is_client_error() && code != 429 && code != 408;
-        }
+    if let Some(code) = upstream_status(err) {
+        return (400..500).contains(&code) && code != 429 && code != 408;
     }
-    // Fallback: parse status codes from stringified errors (some providers
-    // embed codes in error messages rather than returning typed HTTP errors).
     let msg = err.to_string();
-    for word in msg.split(|c: char| !c.is_ascii_digit()) {
-        if let Ok(code) = word.parse::<u16>() {
-            if (400..500).contains(&code) {
-                return code != 429 && code != 408;
-            }
-        }
-    }
 
     // Heuristic: detect auth/model failures by keyword when no HTTP status
     // is available (e.g. gRPC or custom transport errors).
@@ -80,6 +75,27 @@ fn is_non_retryable(err: &anyhow::Error) -> bool {
             || msg_lower.contains("unsupported")
             || msg_lower.contains("does not exist")
             || msg_lower.contains("invalid"))
+}
+
+/// The HTTP status an upstream failure carries: the typed one when the error
+/// is a `reqwest` error that has one, otherwise the first 4xx number in the
+/// error text, because some providers embed the code in the message instead of
+/// returning a typed HTTP error.
+fn upstream_status(err: &anyhow::Error) -> Option<u16> {
+    if let Some(reqwest_err) = err.downcast_ref::<reqwest::Error>() {
+        if let Some(status) = reqwest_err.status() {
+            return Some(status.as_u16());
+        }
+    }
+    let msg = err.to_string();
+    for word in msg.split(|c: char| !c.is_ascii_digit()) {
+        if let Ok(code) = word.parse::<u16>() {
+            if (400..500).contains(&code) {
+                return Some(code);
+            }
+        }
+    }
+    None
 }
 
 fn is_context_window_exceeded(err: &anyhow::Error) -> bool {
@@ -217,19 +233,23 @@ fn push_failure(
     reason: &str,
     error_detail: &str,
 ) {
+    // The name is a `custom:` URL the operator typed, so userinfo and query
+    // come out before it reaches the attempt log or the aggregate error.
+    let provider = without_userinfo_and_query(provider_name);
     failures.push(format!(
-        "provider={provider_name} model={model} attempt {attempt}/{max_attempts}: {reason}; error={error_detail}"
+        "provider={provider} model={model} attempt {attempt}/{max_attempts}: {reason}; error={error_detail}"
     ));
 }
 
-/// Keep the FIRST local refusal the chain produced.
+/// Keep the FIRST configure-time failure the chain produced: a local
+/// refusal, or a provider that has no key configured.
 ///
-/// A refusal is decided before anything is sent: a credential is not set, or
-/// the request names a route the configuration cannot serve. No retry, no
-/// fallback and no model change can change it, so the turn must fail with the
-/// sentence the provider wrote — not with this wrapper's aggregate, which
-/// buries that sentence under every other attempt. The typed cause stays in
-/// the chain, so a caller can still recognise the refusal by type.
+/// Both are decided before anything is sent: a credential is not set, or the
+/// request names a route the configuration cannot serve. No retry, no
+/// fallback and no model change can change either, so the turn must fail
+/// with the error the provider wrote — not with this wrapper's aggregate,
+/// which buries it under every other attempt. The typed cause stays in the
+/// chain, so a caller can still recognise which of the two it was by type.
 ///
 /// An ordinary failure leaves the slot empty, and the aggregate stays the
 /// top-level error it always was.
@@ -237,11 +257,54 @@ fn keep_first_refusal(slot: &mut Option<(anyhow::Error, String)>, error: anyhow:
     if slot.is_some() {
         return;
     }
-    let Some(detail) = super::local_refusal::local_refusal_text(&error) else {
-        return;
+    let detail = match super::local_refusal::local_refusal_text(&error) {
+        Some(text) => text.to_string(),
+        None => match provider_key_missing(&error) {
+            // The coded `Display`, not the bare sentence: the top-level text
+            // is what a streaming surface forwards verbatim, and the code
+            // travels in the text there.
+            Some(missing) => missing.to_string(),
+            None => return,
+        },
     };
-    let detail = detail.to_string();
     *slot = Some((error, detail));
+}
+
+/// Keep the FIRST authentication failure the chain produced: a provider that
+/// answered 401 or 403 to the credential it was sent.
+///
+/// The operator has to fix the credential outside the server, so when the chain
+/// runs out of providers this is the answer, not the aggregate that buries it
+/// under every other attempt. A local refusal is never one: its sentence may
+/// mention a status, but nothing was sent.
+fn keep_first_auth_failure(
+    slot: &mut Option<ProviderAuthError>,
+    provider_name: &str,
+    error: &anyhow::Error,
+) {
+    if slot.is_some() || is_local_refusal(error) {
+        return;
+    }
+    if let Some(status @ (401 | 403)) = upstream_status(error) {
+        *slot = Some(ProviderAuthError::new(provider_name, status));
+    }
+}
+
+/// What a chain that ran out of providers fails with.
+fn exhausted(failures: &[String], auth_failure: Option<ProviderAuthError>) -> anyhow::Error {
+    match auth_failure {
+        Some(auth) => {
+            tracing::warn!(
+                attempts = %failures.join(" | "),
+                "providers exhausted; a provider rejected the credential"
+            );
+            auth.into()
+        }
+        None => anyhow::anyhow!(
+            "All providers/models failed. Attempts:\n{}",
+            failures.join("\n")
+        ),
+    }
 }
 
 // ── Resilient Provider Wrapper ────────────────────────────────────────────
@@ -309,7 +372,11 @@ impl ReliableProvider {
             return;
         }
         if let Some((primary, _)) = self.providers.first() {
-            announce(primary, answered);
+            // The ids can be `custom:` endpoints with userinfo or a query;
+            // the notice is printed, so strip them as the logs do.
+            let primary = without_userinfo_and_query(primary);
+            let answered = without_userinfo_and_query(answered);
+            announce(&primary, &answered);
         }
     }
 
@@ -348,9 +415,12 @@ impl Provider for ReliableProvider {
 
     async fn warmup(&self) -> anyhow::Result<()> {
         for (name, provider) in &self.providers {
-            tracing::info!(provider = name, "Warming up provider connection pool");
+            tracing::info!(
+                provider = %without_userinfo_and_query(name),
+                "Warming up provider connection pool"
+            );
             if provider.warmup().await.is_err() {
-                tracing::warn!(provider = name, "Warmup failed (non-fatal)");
+                tracing::warn!(provider = %without_userinfo_and_query(name), "Warmup failed (non-fatal)");
             }
         }
         Ok(())
@@ -368,6 +438,9 @@ impl Provider for ReliableProvider {
         // The first local refusal the chain produced, kept aside so the turn
         // fails with it instead of with the aggregate below.
         let mut refusal: Option<(anyhow::Error, String)> = None;
+        // The first provider that rejected the credential, kept for the same
+        // reason when no refusal settled the turn.
+        let mut auth_failure: Option<ProviderAuthError> = None;
 
         // Outer: model fallback chain. Middle: provider priority. Inner: retries.
         // Each iteration: attempt one (provider, model) call. On success, return
@@ -385,7 +458,7 @@ impl Provider for ReliableProvider {
                         Ok(resp) => {
                             if attempt > 0 || *current_model != model {
                                 tracing::info!(
-                                    provider = provider_name,
+                                    provider = %without_userinfo_and_query(provider_name),
                                     model = *current_model,
                                     attempt,
                                     original_model = model,
@@ -417,7 +490,7 @@ impl Provider for ReliableProvider {
 
                             if non_retryable {
                                 tracing::warn!(
-                                    provider = provider_name,
+                                    provider = %without_userinfo_and_query(provider_name),
                                     model = *current_model,
                                     error = %error_detail,
                                     "Non-retryable error, moving on"
@@ -430,6 +503,7 @@ impl Provider for ReliableProvider {
                                     );
                                 }
 
+                                keep_first_auth_failure(&mut auth_failure, provider_name, &e);
                                 keep_first_refusal(&mut refusal, e);
                                 break;
                             }
@@ -437,7 +511,7 @@ impl Provider for ReliableProvider {
                             if attempt < self.max_retries {
                                 let wait = self.compute_backoff(backoff_ms, &e);
                                 tracing::warn!(
-                                    provider = provider_name,
+                                    provider = %without_userinfo_and_query(provider_name),
                                     model = *current_model,
                                     attempt = attempt + 1,
                                     backoff_ms = wait,
@@ -453,7 +527,7 @@ impl Provider for ReliableProvider {
                 }
 
                 tracing::warn!(
-                    provider = provider_name,
+                    provider = %without_userinfo_and_query(provider_name),
                     model = *current_model,
                     "Exhausted retries, trying next provider/model"
                 );
@@ -475,10 +549,7 @@ impl Provider for ReliableProvider {
             return Err(cause.context(detail));
         }
 
-        anyhow::bail!(
-            "All providers/models failed. Attempts:\n{}",
-            failures.join("\n")
-        )
+        Err(exhausted(&failures, auth_failure))
     }
 
     async fn chat_with_history(
@@ -492,6 +563,9 @@ impl Provider for ReliableProvider {
         // The first local refusal the chain produced, kept aside so the turn
         // fails with it instead of with the aggregate below.
         let mut refusal: Option<(anyhow::Error, String)> = None;
+        // The first provider that rejected the credential, kept for the same
+        // reason when no refusal settled the turn.
+        let mut auth_failure: Option<ProviderAuthError> = None;
 
         for current_model in &models {
             for (provider_index, (provider_name, provider)) in self.providers.iter().enumerate() {
@@ -505,7 +579,7 @@ impl Provider for ReliableProvider {
                         Ok(resp) => {
                             if attempt > 0 || *current_model != model {
                                 tracing::info!(
-                                    provider = provider_name,
+                                    provider = %without_userinfo_and_query(provider_name),
                                     model = *current_model,
                                     attempt,
                                     original_model = model,
@@ -537,7 +611,7 @@ impl Provider for ReliableProvider {
 
                             if non_retryable {
                                 tracing::warn!(
-                                    provider = provider_name,
+                                    provider = %without_userinfo_and_query(provider_name),
                                     model = *current_model,
                                     error = %error_detail,
                                     "Non-retryable error, moving on"
@@ -550,6 +624,7 @@ impl Provider for ReliableProvider {
                                     );
                                 }
 
+                                keep_first_auth_failure(&mut auth_failure, provider_name, &e);
                                 keep_first_refusal(&mut refusal, e);
                                 break;
                             }
@@ -557,7 +632,7 @@ impl Provider for ReliableProvider {
                             if attempt < self.max_retries {
                                 let wait = self.compute_backoff(backoff_ms, &e);
                                 tracing::warn!(
-                                    provider = provider_name,
+                                    provider = %without_userinfo_and_query(provider_name),
                                     model = *current_model,
                                     attempt = attempt + 1,
                                     backoff_ms = wait,
@@ -573,7 +648,7 @@ impl Provider for ReliableProvider {
                 }
 
                 tracing::warn!(
-                    provider = provider_name,
+                    provider = %without_userinfo_and_query(provider_name),
                     model = *current_model,
                     "Exhausted retries, trying next provider/model"
                 );
@@ -587,10 +662,7 @@ impl Provider for ReliableProvider {
             return Err(cause.context(detail));
         }
 
-        anyhow::bail!(
-            "All providers/models failed. Attempts:\n{}",
-            failures.join("\n")
-        )
+        Err(exhausted(&failures, auth_failure))
     }
 
     async fn chat(
@@ -604,6 +676,9 @@ impl Provider for ReliableProvider {
         // The first local refusal the chain produced, kept aside so the turn
         // fails with it instead of with the aggregate below.
         let mut refusal: Option<(anyhow::Error, String)> = None;
+        // The first provider that rejected the credential, kept for the same
+        // reason when no refusal settled the turn.
+        let mut auth_failure: Option<ProviderAuthError> = None;
 
         for current_model in &models {
             for (provider_index, (provider_name, provider)) in self.providers.iter().enumerate() {
@@ -618,7 +693,7 @@ impl Provider for ReliableProvider {
                         Ok(resp) => {
                             if attempt > 0 || *current_model != model {
                                 tracing::info!(
-                                    provider = provider_name,
+                                    provider = %without_userinfo_and_query(provider_name),
                                     model = *current_model,
                                     attempt,
                                     original_model = model,
@@ -650,7 +725,7 @@ impl Provider for ReliableProvider {
 
                             if non_retryable {
                                 tracing::warn!(
-                                    provider = provider_name,
+                                    provider = %without_userinfo_and_query(provider_name),
                                     model = *current_model,
                                     error = %error_detail,
                                     "Non-retryable error, moving on"
@@ -663,6 +738,7 @@ impl Provider for ReliableProvider {
                                     );
                                 }
 
+                                keep_first_auth_failure(&mut auth_failure, provider_name, &e);
                                 keep_first_refusal(&mut refusal, e);
                                 break;
                             }
@@ -670,7 +746,7 @@ impl Provider for ReliableProvider {
                             if attempt < self.max_retries {
                                 let wait = self.compute_backoff(backoff_ms, &e);
                                 tracing::warn!(
-                                    provider = provider_name,
+                                    provider = %without_userinfo_and_query(provider_name),
                                     model = *current_model,
                                     attempt = attempt + 1,
                                     backoff_ms = wait,
@@ -686,7 +762,7 @@ impl Provider for ReliableProvider {
                 }
 
                 tracing::warn!(
-                    provider = provider_name,
+                    provider = %without_userinfo_and_query(provider_name),
                     model = *current_model,
                     "Exhausted retries, trying next provider/model"
                 );
@@ -700,10 +776,7 @@ impl Provider for ReliableProvider {
             return Err(cause.context(detail));
         }
 
-        anyhow::bail!(
-            "All providers/models failed. Attempts:\n{}",
-            failures.join("\n")
-        )
+        Err(exhausted(&failures, auth_failure))
     }
 
     fn supports_native_tools(&self) -> bool {
@@ -814,6 +887,9 @@ impl Provider for ReliableProvider {
         // The first local refusal the chain produced, kept aside so the turn
         // fails with it instead of with the aggregate below.
         let mut refusal: Option<(anyhow::Error, String)> = None;
+        // The first provider that rejected the credential, kept for the same
+        // reason when no refusal settled the turn.
+        let mut auth_failure: Option<ProviderAuthError> = None;
 
         for current_model in &models {
             for (provider_index, (provider_name, provider)) in self.providers.iter().enumerate() {
@@ -827,7 +903,7 @@ impl Provider for ReliableProvider {
                         Ok(resp) => {
                             if attempt > 0 || *current_model != model {
                                 tracing::info!(
-                                    provider = provider_name,
+                                    provider = %without_userinfo_and_query(provider_name),
                                     model = *current_model,
                                     attempt,
                                     original_model = model,
@@ -859,7 +935,7 @@ impl Provider for ReliableProvider {
 
                             if non_retryable {
                                 tracing::warn!(
-                                    provider = provider_name,
+                                    provider = %without_userinfo_and_query(provider_name),
                                     model = *current_model,
                                     error = %error_detail,
                                     "Non-retryable error, moving on"
@@ -872,6 +948,7 @@ impl Provider for ReliableProvider {
                                     );
                                 }
 
+                                keep_first_auth_failure(&mut auth_failure, provider_name, &e);
                                 keep_first_refusal(&mut refusal, e);
                                 break;
                             }
@@ -879,7 +956,7 @@ impl Provider for ReliableProvider {
                             if attempt < self.max_retries {
                                 let wait = self.compute_backoff(backoff_ms, &e);
                                 tracing::warn!(
-                                    provider = provider_name,
+                                    provider = %without_userinfo_and_query(provider_name),
                                     model = *current_model,
                                     attempt = attempt + 1,
                                     backoff_ms = wait,
@@ -895,7 +972,7 @@ impl Provider for ReliableProvider {
                 }
 
                 tracing::warn!(
-                    provider = provider_name,
+                    provider = %without_userinfo_and_query(provider_name),
                     model = *current_model,
                     "Exhausted retries, trying next provider/model"
                 );
@@ -909,10 +986,7 @@ impl Provider for ReliableProvider {
             return Err(cause.context(detail));
         }
 
-        anyhow::bail!(
-            "All providers/models failed. Attempts:\n{}",
-            failures.join("\n")
-        )
+        Err(exhausted(&failures, auth_failure))
     }
 
     fn supports_streaming(&self) -> bool {
@@ -961,7 +1035,7 @@ impl Provider for ReliableProvider {
                 while let Some(chunk) = stream.next().await {
                     if let Err(ref e) = chunk {
                         tracing::warn!(
-                            provider = provider_clone,
+                            provider = %without_userinfo_and_query(&provider_clone),
                             model = current_model,
                             "Streaming error: {e}"
                         );
@@ -1638,6 +1712,72 @@ mod tests {
         );
     }
 
+    /// A provider that fails only at request time — the factory built it
+    /// without a key, so the failure arrives here, one call in — must keep
+    /// its missing-key TYPE through this wrapper. `exhausted` must return
+    /// the recorded missing-key type, not its aggregate, or the gateway that
+    /// answers by type reads the aggregate's text and answers 500.
+    #[tokio::test]
+    async fn a_request_time_missing_key_keeps_its_type_through_the_chain() {
+        let messages = vec![ChatMessage::user("hello")];
+        let chain = || {
+            ReliableProvider::new(
+                vec![(
+                    "openrouter".into(),
+                    Box::new(crate::providers::openrouter::OpenRouterProvider::new(None))
+                        as Box<dyn Provider>,
+                )],
+                0,
+                1,
+            )
+        };
+
+        for (name, error) in [
+            (
+                "chat_with_system",
+                chain()
+                    .chat_with_system(None, "hello", "gpt-5", 0.0)
+                    .await
+                    .expect_err("an unkeyed provider must fail the turn"),
+            ),
+            (
+                "chat_with_history",
+                chain()
+                    .chat_with_history(&messages, "gpt-5", 0.0)
+                    .await
+                    .expect_err("an unkeyed provider must fail the turn"),
+            ),
+            (
+                "chat",
+                chain()
+                    .chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                        },
+                        "gpt-5",
+                        0.0,
+                    )
+                    .await
+                    .expect_err("an unkeyed provider must fail the turn"),
+            ),
+        ] {
+            assert!(
+                !error.to_string().contains("All providers/models failed"),
+                "{name}: the aggregate must not bury the missing key: {error}"
+            );
+            let missing = provider_key_missing(&error).unwrap_or_else(|| {
+                panic!("{name}: the missing-key type must stay in the chain: {error:?}")
+            });
+            let sentence = missing.sentence();
+            assert!(sentence.contains("openrouter"), "{name}: {sentence}");
+            assert!(
+                sentence.contains("OPENROUTER_API_KEY"),
+                "{name}: {sentence}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn chat_with_history_retries_then_recovers() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -2014,6 +2154,132 @@ mod tests {
             1,
             "must not retry on 401 — should be exactly 1 call"
         );
+    }
+
+    /// A wrapper whose only provider fails every call with `error`.
+    fn failing_provider(error: &'static str) -> ReliableProvider {
+        ReliableProvider::new(
+            vec![(
+                "primary".into(),
+                Box::new(MockProvider {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    fail_until_attempt: usize::MAX,
+                    response: "never",
+                    error,
+                }),
+            )],
+            1,
+            1,
+        )
+    }
+
+    /// The typed auth failure a failed turn carries, as `(provider, status)`
+    /// read through its sentence.
+    fn auth_sentence(error: &anyhow::Error) -> Option<String> {
+        crate::providers::provider_auth_failure_sentence(error)
+    }
+
+    /// Every aggregate the wrapper offers must keep the provider that rejected
+    /// the credential, by type, so a caller does not read the status from text.
+    #[tokio::test]
+    async fn a_provider_that_rejects_the_credential_fails_every_aggregate_with_a_typed_cause() {
+        let messages = vec![ChatMessage::user("hello")];
+        for (text, sentence) in [
+            (
+                "Custom API error (401 Unauthorized): {\"error\":\"bad key\"}",
+                "provider primary rejected the credential (HTTP 401)",
+            ),
+            (
+                "Custom API error (403 Forbidden): {\"error\":\"no access\"}",
+                "provider primary rejected the credential (HTTP 403)",
+            ),
+        ] {
+            let results = [
+                (
+                    "chat_with_system",
+                    failing_provider(text)
+                        .chat_with_system(None, "hello", "m", 0.0)
+                        .await,
+                ),
+                (
+                    "chat_with_history",
+                    failing_provider(text)
+                        .chat_with_history(&messages, "m", 0.0)
+                        .await,
+                ),
+                (
+                    "chat",
+                    failing_provider(text)
+                        .chat(
+                            ChatRequest {
+                                messages: &messages,
+                                tools: None,
+                            },
+                            "m",
+                            0.0,
+                        )
+                        .await
+                        .map(|_| String::new()),
+                ),
+                (
+                    "chat_with_tools",
+                    failing_provider(text)
+                        .chat_with_tools(&messages, &[], "m", 0.0)
+                        .await
+                        .map(|_| String::new()),
+                ),
+            ];
+            for (method, result) in results {
+                let error = result.expect_err("a rejected credential must fail the turn");
+                assert_eq!(
+                    auth_sentence(&error).as_deref(),
+                    Some(sentence),
+                    "{method}: {error:#}"
+                );
+                // The upstream body must not ride along in what the turn shows.
+                assert!(
+                    !error.to_string().contains("bad key")
+                        && !error.to_string().contains("no access"),
+                    "{method}: the text of the failure carries the upstream body: {error}"
+                );
+            }
+        }
+    }
+
+    /// Only a 401 or a 403 is an authentication failure. A server error, or a
+    /// request the provider found malformed, keeps the aggregate.
+    #[tokio::test]
+    async fn other_failures_keep_the_aggregate_and_no_auth_cause() {
+        for text in [
+            "API error (500 Internal Server Error): upstream down",
+            "API error (400 Bad Request): unknown parameter",
+            "API error (404 Not Found): no such model route",
+        ] {
+            let error = failing_provider(text)
+                .chat_with_system(None, "hello", "m", 0.0)
+                .await
+                .expect_err("the provider fails");
+            assert!(auth_sentence(&error).is_none(), "{text}: {error:#}");
+            assert!(
+                error.to_string().contains("All providers/models failed"),
+                "{text}: {error}"
+            );
+        }
+    }
+
+    /// A refusal decided locally fails the turn with its own sentence, even when
+    /// that sentence mentions a status. The error carries no auth failure.
+    #[tokio::test]
+    async fn a_local_refusal_is_returned_as_the_error_even_when_it_names_a_status() {
+        let sentence = "Set the key first; the provider answers 401 without one.";
+
+        let error = refusing_provider(sentence)
+            .chat_with_system(None, "hello", "m", 0.0)
+            .await
+            .expect_err("a local refusal must fail the turn");
+
+        assert!(auth_sentence(&error).is_none(), "{error:#}");
+        assert_eq!(error.to_string(), sentence);
     }
 
     #[tokio::test]
@@ -2631,6 +2897,46 @@ mod tests {
             *seen.lock(),
             vec![("primary".to_string(), "fallback".to_string())]
         );
+    }
+
+    /// A `custom:` id with userinfo and a query is announced without them: the
+    /// notice is printed, so the credential-bearing parts must not reach it.
+    #[tokio::test]
+    async fn failover_announcement_strips_userinfo_and_query_from_custom_ids() {
+        let (seen, announce) = recording_announcer();
+        let provider = ReliableProvider::new(
+            vec![
+                (
+                    "custom:https://user:secret@primary.example/v1?key=abc".into(),
+                    Box::new(MockProvider {
+                        calls: Arc::new(AtomicUsize::new(0)),
+                        fail_until_attempt: usize::MAX,
+                        response: "never",
+                        error: "primary down",
+                    }),
+                ),
+                (
+                    "fallback".into(),
+                    Box::new(MockProvider {
+                        calls: Arc::new(AtomicUsize::new(0)),
+                        fail_until_attempt: 0,
+                        response: "from fallback",
+                        error: "fallback down",
+                    }),
+                ),
+            ],
+            0,
+            1,
+        )
+        .with_failover_announce(announce);
+
+        let result = provider.simple_chat("hello", "test", 0.0).await.unwrap();
+        assert_eq!(result, "from fallback");
+        let announced = seen.lock().clone();
+        assert_eq!(announced.len(), 1);
+        let (primary, answered) = &announced[0];
+        assert_eq!(primary, "custom:https://primary.example/v1");
+        assert_eq!(answered, "fallback");
     }
 
     /// The primary answers: nothing is announced.

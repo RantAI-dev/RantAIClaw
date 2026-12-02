@@ -71,10 +71,21 @@ Non-2xx responses share one shape:
 }
 ```
 
-`error` is one of `unauthorized` (401), `bad_request` (400), `not_found`
-(404), `conflict` (409), `internal_error` (500). `detail` is present when the handler has more
-to say (it is always present for `internal_error`, which carries the
-sanitized error text).
+`error` is one of `unauthorized` (401), `bad_request` (400), `nothing_to_apply` (400),
+`not_found` (404), `conflict` (409), `provider_key_missing` (400), `internal_error` (500),
+`provider_auth_failed` (502), `upstream_unreachable` (502).
+`detail` is present when the handler has more to say (it is always present for
+`internal_error`, which carries the sanitized error text).
+
+- `nothing_to_apply` is a config write whose body names no field to change. It saves nothing.
+- `provider_key_missing` is a provider that has no key configured, so there is no credential to send. It is the operator's configuration to fill in, not a rejected key and not a server fault. The chat routes name the provider id and the environment variable to set in `detail`; the streaming chat route carries the same words in its `error` event as `provider_key_missing: provider <id>: API key not set — set <ENV> or store a key in config`. Never a key value. The routes that answer it are the chat routes, `POST /api/v1/cron/{id}/run` for an agent job, and the `POST /webhook` and `POST /triggers/{path}` doors (which sit outside `/api/v1` but share this error shape).
+- `provider_auth_failed` is a provider that answered `401` or `403` to the credential it was sent. The chat and cron routes name the provider id and the upstream status in the `detail`; the KB routes name the service only, with a fixed sentence. Never the key and never the upstream body. The operator fixes the key outside the gateway. The routes that answer it are the chat routes, the `POST /webhook` and `POST /triggers/{path}` doors (which sit outside `/api/v1` but share this error shape), `POST /api/v1/kb/search`, the KB ingest route `POST /api/v1/kb/documents` (for a rejected embedding key, because the embedding call runs synchronously on that route, which answers 502; a rejected chat key during the detached extraction is logged and the ingest still answers `200`, because extraction runs in the background), `POST /api/v1/kb/documents/{id}/re-extract` (when every chunk fails and the chat endpoint refused the key; a partial failure still answers `200`), `POST /api/v1/memory` when the embedding provider rejects the key, and `POST /api/v1/cron/{id}/run` for an agent job. A shell job under cron run still answers `200` with `success:false`. The one deliberate exception is `GET /api/v1/memory?q=` (see the memory route below).
+- `upstream_unreachable` is a KB embedding or chat endpoint that did not answer (502). The `detail`
+  names the service without its URL. See `docs/reference/kb.md` for the KB routes.
+- The config write routes (`/config/*`, `/secrets`, `/channels/*` and the MCP server route) refuse
+  a request body that names a field the route does not know. The answer is `400 bad_request`, and
+  `detail` names the field. A body that is not valid JSON gets the same `400`. These checks run
+  before the bearer check, so an unauthenticated client that sends such a body sees the `400`.
 
 ## Example base URL
 
@@ -155,6 +166,7 @@ tokens, session ids, or paths.
   and it is `null` when the profile has no preset. The `autonomy` level alone
   cannot tell Manual from Smart: both are `Supervised` and differ only in
   `always_ask`.
+  The `provider` field is the configured default provider id with its userinfo and query removed; send it back to the models, refresh and chat routes and the gateway resolves it to the configured id.
 - **Status codes**: `200`, `401`.
 
 ### GET /api/v1/doctor
@@ -190,6 +202,7 @@ tokens, session ids, or paths.
   the async runtime). The three live checks (`provider.ping`, `channels.auth`,
   `mcp.startup`) are not run in brief mode; their names are returned in
   `skipped` so a client can say so rather than imply an all-green gateway.
+  Every string in the response has URL userinfo and query removed.
 - **Status codes**: `200`, `401`.
 
 ---
@@ -220,8 +233,11 @@ tokens, session ids, or paths.
   same rule as the models-refresh route; an unconfigured id is refused with
   `400` before any agent runs. When the body switches to a provider other
   than the configured `default_provider`, the top-level `api_key` does not
-  follow the switch — the named provider resolves only its own
-  `provider_api_keys` entry and env key.
+  follow the switch: the named provider resolves only its own
+  `provider_api_keys` entry and env key. The id may be the redacted form
+  that `/status` shows (no userinfo, no query): the gateway maps it back to
+  the one configured provider it came from. When two configured ids redact
+  to the same form, the turn is refused with `400` and nothing runs.
 - **`message` is the user's words.** Anything a client adds for rendering or
   context travels in its own field, and only `message` is persisted. A client
   that appends its own instructions to `message` gets them stored as part of the
@@ -260,14 +276,19 @@ tokens, session ids, or paths.
     "session_id": "the session this turn was persisted to"
   }
   ```
+  The `provider` field in the sync answer is the id without userinfo or query, the same form `/status` shows; send it back as the request `provider` on a later turn and the gateway resolves it to the configured provider.
   A completed, non-empty turn is persisted to `sessions.db` with
   `source = "api"`; a failed or empty-answer turn is not persisted (no
   session is created/appended).
 - **Status codes**: `200`, `400` (empty `message`, no model configured, a provider
-  name that does not exist, or a refusal the provider decided locally — a missing
+  name that does not exist, a redacted provider id that matches more than one
+  configured provider, or a refusal the provider decided locally, such as a missing
   Gemini or AWS Bedrock credential, an Ollama `:cloud` model, a removed
-  subscription login, an Anthropic setup-token — with the fix named in the body),
+  subscription login or an Anthropic setup-token, with the fix named in the body),
   `401`,
+  `502` (`provider_auth_failed`: the provider answered `401` or `403` to the credential it was
+  sent, and the body names the provider id and that status; the 502 JSON route always carries
+  this code),
   `500` (any other provider/agent error — the body is sanitized of secret-looking
   tokens before being returned).
 - **One failure, one sentence, both modes.** A turn the provider refuses before it
@@ -275,6 +296,12 @@ tokens, session ids, or paths.
   was removed — fails with the same words on both modes: the sync form answers
   `400` with the sentence in the body, and the streaming form answers `200` and
   carries the same sentence in its `error` event.
+- **A rejected credential is a `502`, and its streaming form says so in the text.** The sync form
+  answers `502` with the code `provider_auth_failed`. The streaming form has no status line left to
+  change. An `error` event raised while the turn runs starts its `message` with
+  `provider_auth_failed:` and then names the provider and the status, for example
+  `provider_auth_failed: provider openrouter rejected the credential (HTTP 401)`. An error from
+  building the agent for the turn carries the sentence without that prefix.
 
 **Tool approvals on the non-streaming form.** A turn requested without the SSE
 `Accept` header has no stream for an approval modal to be raised on and no
@@ -823,6 +850,10 @@ should check the encoded size and say so plainly rather than surfacing a bare
     and selects that conversation's notes; absent keeps the unfiltered read.
     Applies to both list and `q` recall. The `total` count reflects the
     filtered set.
+  - A `q` search keeps keyword-only results with `200` when the embedding
+    provider rejects its key or cannot be reached. It does not answer
+    `502 provider_auth_failed`, because a failed recall would read as "the
+    agent has no memory". The response carries no new field for this.
 - **Response** `200`:
   ```json
   {
@@ -903,6 +934,9 @@ should check the encoded size and say so plainly rather than surfacing a bare
     `session_id` stays in the database.
 - **Response** `201`: `{ "key": "office", "stored": true, "notes": [] }`. `notes`
   lists what the screen changed in `content`, and is empty when nothing changed.
+- When semantic search is configured, the write embeds the note. A provider that rejects the
+  embedding key answers `502 provider_auth_failed` and the note is **not** stored; an embedding
+  outage that is not a rejected credential still stores the note, without a vector.
 - **Response** `409` — the key already belongs to another memory place. A key keeps
   the place it was first stored in, so a request with a different `session_id`
   (including none, against a scoped row) fails and changes nothing:
@@ -914,7 +948,8 @@ should check the encoded size and say so plainly rather than surfacing a bare
   ```
   Choose another key. Writing the same key from the same place replaces the note.
 - **Status codes**: `201`, `400` (`invalid_content` for blank content,
-  `rejected_content` for content the screen refuses), `401`, `409`, `500`.
+  `rejected_content` for content the screen refuses), `401`, `409`, `500`,
+  `502` (`provider_auth_failed` when the embedding provider rejects the key).
 
 ### GET /api/v1/memory/{key}
 
@@ -992,6 +1027,12 @@ should check the encoded size and say so plainly rather than surfacing a bare
   Note the two response shapes for the same `200` differ by whether
   `configured` is present — a client must branch on that field rather than
   assuming a fixed shape.
+- `always_on_kbs` is answered without ids whose knowledge-base group no longer
+  exists, so a client that loads the persona never sends a deleted group as
+  `groups`. The filter is read-only: `persona.toml` itself is rewritten only
+  by the next persona save (`PUT /api/v1/personality`) or the next group
+  delete (`DELETE /api/v1/kb/groups/{id}`). When the knowledge base is turned
+  off or its store cannot answer, the stored list is returned as it is.
 - **Status codes**: `200`, `401`.
 
 ### PUT /api/v1/personality
@@ -1085,7 +1126,10 @@ is created first.
   builds from, so a channel cannot exist in one and not the other.
 
   **Two axes, not one.** `support` is `"supported"` or `"under_development"` and
-  says what the project undertakes; it is the owner's decision. `verification` is
+  says what the project undertakes; it is the owner's decision. The `webhook`
+  row alone carries a third value, `"gateway_served"`: it has no `Channel`
+  implementer, because the gateway serves `POST /webhook` itself, so it sits on
+  neither rung. `verification` is
   `"driven"` or `"not_driven"` and says whether anyone has driven a round trip
   against the real platform. They move independently, and the Discord row above
   is the combination that made the split necessary: committed to, never driven.
@@ -1168,7 +1212,8 @@ is created first.
   the curated fallback list) or `"curated"` (no cache entry). `age_secs` is
   `null` when `source` is `"curated"`. This never makes a network call — see
   the refresh endpoint below for that.
-- **Status codes**: `200`, `401`.
+  The id may be the redacted form from `/status`; the gateway resolves it to the configured provider, and answers `400` when it matches more than one configured provider.
+- **Status codes**: `200`, `400` (the provider id matches more than one configured provider), `401`.
 
 ### POST /api/v1/providers/{id}/models/refresh
 
@@ -1201,7 +1246,7 @@ is created first.
     "detail": "present only when refreshed is false — the fetch error"
   }
   ```
-- **Status codes**: `200`, `401`, `500` (only if the refresh task itself
+- **Status codes**: `200`, `400` (the provider id matches more than one configured provider), `401`, `500` (only if the refresh task itself
   panics — not for an ordinary fetch failure).
 
 ---
@@ -1266,8 +1311,16 @@ no stored arg is taken as written.
   ```json
   { "provider": "openrouter", "model": "...", "temperature": 0.7 }
   ```
-- **Response** `200`: `{ "default_provider": "...", "default_model": "...", "default_temperature": 0.7 }`
-- **Status codes**: `200`, `400`, `401`, `500`.
+- **Response** `200`: `{ "default_provider": "...", "default_model": "...", "default_temperature": 0.7 }`,
+  plus a `warning` string when the switch leaves the new provider unusable (see below).
+- **`warning`** is present only when the request sets `provider` and the new provider has no usable
+  credential, or is a removed subscription login. The switch is still saved. Channels and chat
+  cannot use that provider until a key is added. The field is absent otherwise.
+- The `provider` field may be the redacted form from `/status`; the gateway resolves it to the configured provider, and answers `400` when it matches more than one configured provider.
+- The answer's `default_provider` and `warning` are the id without userinfo or query, the same form `/status` shows; a client that sends `default_provider` back as the request `provider` resolves to the configured provider.
+- **Status codes**: `200`, `400` (an unknown field, a body with none of `provider`, `model`,
+  `temperature`: `nothing_to_apply`, or a `provider` id that matches more than one configured
+  provider), `401`, `500`.
 
 ### PUT /api/v1/config/autonomy
 
@@ -1296,8 +1349,9 @@ no stored arg is taken as written.
   `[cost] max_tokens_per_day`. Sending it does not fail the request — it does nothing.
 - **Response** `200`: `{ "level": "...", "max_actions_per_hour": 20, ... }` — the autonomy
   config itself. The preset is not echoed back; the response carries no `preset` field.
-- **Status codes**: `200`, `400` (unparseable `level`, an unknown `preset`, or a rejected
-  command entry), `401`.
+- **Status codes**: `200`, `400` (unparseable `level`, an unknown `preset`, a rejected
+  command entry, an unknown field, or a body with no field that changes the policy:
+  `nothing_to_apply`), `401`.
 
 ### GET / PUT /api/v1/secrets
 
@@ -1308,16 +1362,23 @@ no stored arg is taken as written.
   credentials is read as that played-back value and keeps the stored credentials. To drop them, send `""`
   first and then the new URL.
 - **PUT response** `200`: `{ "ok": true, "api_key_present": true }`
-- **Status codes**: `200`, `400`, `401`, `500`.
+- **Status codes**: `200`, `400` (an unknown field, such as a misspelled `api_key`, or `{}`:
+  `nothing_to_apply`), `401`, `500`. `{ "api_key": "" }` is not empty: it clears the key and answers `200`.
 
 ### GET / PUT /api/v1/config/knowledge
 
 - **PUT request**: `{ "enabled": true, "embedding_api_key": "...", "vision_api_key": "..." }`, all optional.
   An omitted key is left alone. **An empty string deletes the key.**
 - **Response** `200`: `{ "enabled": true, "embedding_configured": true, "vision_configured": false, "source": "..." }`
-- Enabling probes the embedding key before persisting, so a bad key fails the request rather
-  than being written and failing later.
-- **Status codes**: `200`, `400`, `401`, `500`.
+- Enabling probes the embedding endpoint before persisting, so a bad key fails the request rather
+  than being written and failing later. The probe is the one `rantaiclaw kb enable` uses: it
+  embeds one short string and refuses the request when the endpoint answers with an error status
+  (the `detail` names the status), when it answers with vectors of a size other than
+  `KB_EMBEDDING_DIM` (the `detail` names both sizes), or when it cannot be reached. A key from `KB_EMBEDDING_API_KEY` or
+  `OPENROUTER_API_KEY` counts as an embedding key for activation and for `embedding_configured`,
+  the same as `GET`.
+- **Status codes**: `200`, `400` (an unknown field, or `{}`: `nothing_to_apply`; a refused
+  embedding probe), `401`, `500`.
 
 ### POST / DELETE /api/v1/config/mcp_servers/{name}
 
@@ -1327,28 +1388,96 @@ no stored arg is taken as written.
   arg keep the stored value (see [Writing back what you read](#writing-back-what-you-read)).
 - **A server is a program to run, not a script.** `command` names the program the agent spawns and
   `args` are that program's arguments. An interpreter handed an inline script is refused with `400`:
-  a shell (`sh`, `bash`, `zsh`, `dash`, `ksh`, `fish`) with `-c` or a combined flag that carries it
-  (`-lc`), `python`/`python3` (or a versioned name such as `python3.12`) with `-c`, `node` with
-  `-e`/`--eval`/`-p`/`--print`, `perl` with `-e`/`-E` or `ruby` with `-e`, `deno eval`, and
-  `npx`/`npm exec` with `-c`/`--call`. The program is
-  resolved first — the basename of `command`, and for `env` the program `env` itself would run — so
+  a shell (`sh`, `bash`, `zsh`, `dash`, `ksh`) with `-c` or any short-option cluster that carries
+  it (`-lc`), fish with `-c`/`-C` — fish's own command flag is uppercase — or the long forms
+  `--command=`/`--execute=`, `python`/`python3` (or a versioned name such as `python3.12`) with
+  `-c`, `node` with `-e`/`--eval`/`-p`/`--print`, with `--import`/`--require`/`-r` handed a
+  `data:` URL, or with `--inspect`/`--inspect-brk`/`--inspect-wait` (which open a debugger port),
+  `perl` with `-e`/`-E` or `ruby` with `-e`, `deno eval`, and `npx`/`npm exec` (or `npm x`) with
+  `-c`/`--call`. A short option is read as a cluster, so the flag is caught when it
+  shares its argument with other flags (`python -Sc`, `node -pe`, `perl -we`) or carries its value
+  attached (`-cprint(1)`). The program is
+  resolved first — the basename of `command`, compared case-insensitively so `/bin/SH` is `sh`,
+  and for `env` the program `env` itself would run — so
   `env sh -c …` and `/bin/bash -lc …` are refused as well. An `env` is read the way GNU `env` reads
   it: its `-S`/`--split-string` word list is split with the quoting GNU honours, a nested `env` is
-  resolved in turn, and the program behind a package runner's `--` is resolved as well. When the
-  program cannot be determined at all — an `env`/`-S` chain that cannot be resolved, or a `-S` word
-  list GNU `env` itself could not split — the route refuses with `400` too, and a `$` in a `-S` word
+  resolved in turn, and the program behind a package runner's `--` is resolved as well. Every
+  positional argument of `npx`/`npm exec` (or `npm x`) before the `--` is a candidate for the
+  program the runner runs (`node@22` runs `node`), and each candidate is checked with the arguments
+  after it, so `npx -y node@22 -e …` is refused. The guard does not try to tell an option's value
+  from the package, because npm has shorthands (`-C`, `--reg`) and
+  more value options than a list could keep: `npx -p cowsay node -e …`, `npx -C /tmp node -e …`,
+  `npx --loglevel silent node -e …` and `npm --prefix /tmp x -c …` are all refused, and a value is
+  only a candidate named `tmp` or `silent`, which no rule reads. A candidate named like an
+  interpreter and followed by an inline flag is refused even when it is the package's own
+  argument (`npx -y pkg node -e …`): that over-refusal is accepted. A candidate whose last path
+  segment is `env` is skipped in two cases. In the first, the arguments behind it are read in full
+  and name no program, as in `npx -y @modelcontextprotocol/server-filesystem /srv/data/env`. In the
+  second, the arguments behind it cannot be read (an option of `env` the guard does not know, a `-S`
+  string it cannot split, more nested `-S` than it follows) and no later word is a `-S` word or a
+  `NAME=value` word, as in `npx --prefix /srv/app/env -y pkg` and
+  `npm exec --prefix /srv/app/env -y pkg`. There GNU `env` would stop at `-y`, so the guard cannot
+  read the words behind it. Every plain word is still checked as a candidate of its own, so `pkg`
+  is checked as a program. Only `-S` and `NAME=value` need the extra refusal: `-S` assembles a
+  program from words that are not candidates, and an assignment changes the environment of the next
+  program. npx runs a binary it finds in the global bin directory, so any other `env` candidate is
+  read as `env`: its `NAME=value` words are checked (`npx -y env NODE_OPTIONS=… pkg`). When the
+  arguments behind it cannot be read and a `-S` or `NAME=value` word follows, the entry is still
+  refused as a program that cannot be determined, as in `npx -y env -S '${P} ${A} ${B}'`. `npm x`, `npm exe` and `npm exec` are
+  found wherever the word stands among npm's arguments, so a value equal to `x`, `exe` or `exec`
+  reads as the subcommand too. The scan is bounded: the guard checks at most 256 programs per entry,
+  the runner and its candidates included, and reads at most 256 arguments of any one program. An
+  entry over either limit (a runner with 256 or more positional arguments, a list of more than 256
+  arguments) is refused with `400` and a message that says the launch chain is too long or too
+  complex to verify. `-c` is read inside a cluster (`npx -yc …`, `npx -pc …`: only an exact `-p`
+  is `--package`, `-p` inside a cluster is `--parseable`). The abbreviation `--c` of `--call` is
+  refused too, because npm resolves it to `--call` (`npx --c '…'`, `npx --c='…'`). `--ca` and `--cal`
+  are refused as well. That is conservative: npm does not necessarily resolve them to `--call`, and
+  the guard makes no claim that it does. `node` with `--loader` or `--experimental-loader` is
+  refused for a `data:`
+  URL like `--import`, and the scheme is read in any case, so `DATA:` is refused too. A module that
+  is a file is not refused, because running a file is running a program. The reading of a short
+  option stops at a letter that takes a value (`python -W`, `-m`, `-X`, `node -r`, `-C`,
+  `perl -I`, `-M`, `-m`, `ruby -r`, `-I`, `npx -w`), so `ruby -rbundler/setup server.rb` and
+  `python -Wignore -m pkg` are accepted while `python -Wignore -c …` is still refused. Perl builds
+  a `use` statement from `-M` and `-m`, so `perl -Mstrict;print(1)` is refused, and an `=` import
+  list (`-MPOSIX=floor`) is not. An environment variable the launcher reads as options counts too:
+  `NODE_OPTIONS` is refused when it holds `-e`, `--eval`, `-p`, `--print`, or `--import`,
+  `--require`, `-r`, `--loader` or `--experimental-loader` with a `data:` URL, or a debugger flag
+  (`--inspect`, `--inspect-brk`, `--inspect-wait`, with or without `=host:port`: the port takes
+  commands from whoever can reach it), and `PERL5OPT` when
+  it holds `-e`, `-E` or a code carrying `-M`/`-m`. `NODE_OPTIONS` is split the way node splits
+  it: only a space separates options, a `"` opens or closes a quoted part, and inside quotes a
+  backslash takes the next character literally, so `--import="d\ata:…"` is read as
+  `--import=data:…`. The check reads the stored `env` that a request inherits or restores from an
+  empty value, and the `NAME=value` words of an `env` command. `RUBYOPT` and `PYTHONSTARTUP` are
+  not read, since neither can hand the launcher code (`RUBYOPT` takes `-r` but no `-e`, and
+  `PYTHONSTARTUP` runs only in an interactive session). The guard reads every argument, so a
+  script's own flag that looks like an inline-script flag (`node server.js -p 3000`,
+  `python server.py -c cfg.json`) is refused too. The guard is best-effort and does not cover:
+  `npm_config_*` environment variables that npm reads as options, `npx --node-options=…`, Python
+  environment variables (`PYTHONWARNINGS` with a dotted category imports a module such as
+  `antigravity`, which runs the program named by `BROWSER`, so a Python launcher can still be
+  made to run code), `perl -d:Module;code`, interpreters it does not know (`uv run`, `bun`, `php`,
+  `pwsh`), and modules that run code (`python -m timeit`). When the program cannot be determined at
+  all — an `env`/`-S` chain that cannot be resolved, or a `-S` word list GNU `env` itself could not
+  split — the route refuses with `400` too, and a `$` in a `-S` word
   list is refused because the route cannot know the expansion. The refusal
   names the program and the flag:
   `MCP command 'sh' may not be given an inline script (-c); the config API runs a program, not a script`.
   A launcher is not affected: `npx -y pkg`, `uvx pkg`, `node path/server.js`, `python -m pkg`,
-  `python path/server.py`, `deno run …` and `docker run …` are all accepted. The check matches these
-  exact program names, so a differently named or wrapped interpreter is not covered —
-  `timeout 5 sh -c …` and `busybox sh -c …` are not refused by this check. The stored `args` count:
-  a request that sends only a `command` inherits them, and an inherited inline script is refused too.
-  Nothing is written when a request is refused.
+  `python path/server.py`, `deno run …` and `docker run …` are all accepted. The check matches
+  these program names (case-insensitively, since a file system may be case-insensitive), so a
+  wrapped interpreter is still not covered — `timeout 5 sh -c …` and `busybox sh -c …` are not
+  refused by this check. This is a guard at the console API's write boundary, not a sandbox: it
+  reads the arguments it is given and resolves the programs they name, and a paired caller can
+  still store any package the registry offers (`npx -y <package>` is accepted). The stored `args`
+  count: a request that sends only a `command` inherits them, and an inherited inline script is
+  refused too. Nothing is written when a request is refused.
 - **POST response** `200`: `{ "name": "...", "added": true, "count": 3 }`
-- **DELETE response** `200`: `{ "name": "...", "removed": true, "count": 2 }`
-- **Status codes**: `200`, `400`, `401`, `500`.
+- **DELETE response** `200`: `{ "name": "...", "removed": true, "count": 2 }`. A name that is not
+  configured answers `404 not_found` and saves nothing.
+- **Status codes**: `200`, `400`, `401`, `404` (`DELETE` of a name that is not configured), `500`.
 
 ### POST / DELETE /api/v1/channels/telegram
 

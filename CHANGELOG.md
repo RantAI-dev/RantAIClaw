@@ -7,7 +7,358 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- `pin-project-lite` moves from 0.2.17 to 0.2.19. crates.io yanked every release from 0.2.15 to 0.2.18, and cargo-deny refuses a yanked crate in the lock.
+- `curve25519-dalek` 5.0.0 moves to 5.1.0 for RUSTSEC-2026-0620 (wrong scalar multiplication on the AVX-512 backend). The 4.1.3 copy pulled by WhatsApp Web's `wa-rs-libsignal` has no patched 4.x release; in 4.x the AVX-512 backend is compiled in only by a nightly compiler, and RantaiClaw builds with stable, so the advisory is waived in `deny.toml` and `sec-audit.yml` with a review date of 2026-12-31.
+
+### Fixed
+
+- **A chat turn for a provider with no key answers 400 `provider_key_missing`, not 500 `internal_error`.** `POST /api/v1/agent/chat` with `"provider":"openai"` and no OpenAI key used to answer 500; it now answers 400 `provider_key_missing`, and the detail names the provider and the environment variable to set, never a key value. The same code answers the streaming chat route (in its `error` event), `POST /api/v1/cron/{id}/run` for an agent job, and the `POST /webhook` and `POST /triggers/{path}` doors. A provider with a key whose credential the provider refuses still answers 502 `provider_auth_failed`.
+- **Owner-only refusals now name each tool's own reason.** A guest refused by the owner-only gate used to read "(it changes who owns the bot)" for every tool; now each refusal states a reason true for that tool (for example, `cron_add` names scheduling), while the refusal itself and who is refused are unchanged.
+- **Tests that capture log output no longer race each other under the parallel test runner.** Log-capture tests install a scoped tracing subscriber to catch the output of the code under test, and two such tests running at once could see each other's (or an empty) capture because the subscriber install is process-wide. Every capture test now holds one shared test-only lock for its whole capture window, so captures never interleave; no production behaviour changed.
+- **LM Studio now honours the `api_url` base URL override.** The LM Studio provider previously always sent requests to `http://localhost:1234/v1`, ignoring a configured `api_url`; it now uses `api_url` when set, falling back to `http://localhost:1234/v1` when no override is given.
+- **A WhatsApp Web session that reached QR pairing but was never scanned no longer reads healthy in the doctor.** The store writes a `device` row with generated keys before pairing, with `pn`, `lid` and `account` still NULL; only a successful pair writes the `account` identity (the library's `SetAccount` path). Both the general doctor and `rantaiclaw channel doctor` used to report "session present" for that pre-pairing state. The probe now opens the session file read-only and requires `id = 1 AND account IS NOT NULL`; a pre-pairing row is reported as not linked, with the same QR/setup hint as a missing file, while a linked store still reads healthy. The probe never creates, migrates or writes the session file and does not block a running daemon. No config, dependency, endpoint or pairing-flow change.
+- **Slack users can redeem pairing codes in a form their client can send.** Slack refuses any message starting with `/` that is not a registered slash command, so `/claim <code>` and `/bind <code>` never reached the bot. A whole Slack message of exactly two tokens, `claim <code>` or `bind <code>` with the verb case-insensitive and the code passing the existing plausibility check, is now rewritten to the shared parser's slash form on the Slack surface only; an ordinary sentence such as `claim the refund for order 12` stays chat, and no other channel gains the shortcut. Pairing hints printed for a Slack channel name the slash-free form, hints printed without a known channel name both forms, and the approval relay's "which one?" and refusal hints on Slack say `approve <name>` without a slash, matching the prompt Slack already sends. No code-minting or validation change, no config schema or dependency change, and no other channel's command form changed.
+
+## [0.38.0-alpha] — 2026-11-27
+
+Paired with claw-ui `v0.3.35`.
+
+**Rolls back to v0.37.0-alpha without a manual fix.** No config schema or dependency change from v0.37.0-alpha (`src/config/schema.rs`, `Cargo.toml` and `Cargo.lock` unchanged apart from the package version), so rolling back to v0.37.0-alpha needs no manual migration.
+
+### Security
+
+- **A knowledge-base search can no longer surface another conversation's attachments.** `SearchFilter` (category, groups, document ids) was applied only by the vector arm: the keyword (BM25) arm and the GraphRAG arm ignored it, and the document inventory in the answer context listed the whole knowledge base when no group was sent. A chat search scoped to one conversation — or to an existing group with no documents — could therefore return another conversation's chunks, with the tell-tale empty title of a BM25-only hit. All three candidate sources and the inventory now resolve their allowed document set through the same store helper, applying the constraint in the store query rather than fetching and discarding; an unscoped search follows the same code paths as before. The request and response shapes, config schema, and group-door behavior are unchanged. (#1229)
+
+### Fixed
+
+- **Deleting a knowledge-base group no longer leaves a stale id behind that breaks console search.** `DELETE /api/v1/kb/groups/{id}` removed the group from the store but left its id in the persona's `always_on_kbs` (set through `PUT /api/v1/personality`). The console sends that list as `groups` on every chat search, so after a delete every console search answered `404 group <id> not found` at the door check, and the chat silently lost all knowledge-base context, including the conversation's own attachments that ride along on the same request. The delete door now removes the id from the persona file in the same request, writing `persona.toml` only when it actually held the id; when the persona cleanup itself fails, the delete answers `500 internal_error` naming the group as already deleted instead of a misleading success. `GET /api/v1/personality` additionally answers `always_on_kbs` without ids whose group no longer exists — a read-only filter, so the file is only rewritten by the next persona save or group delete — which cleans up ids left behind by deletes from before this fix. A group id a client types that never existed is still refused, and the other door checks are unchanged. (#1228)
+- **A knowledge-base extractor failure names the failed service, not the fallback chain.** When both legs of a composite extractor chain failed, `kb ingest` and the upload API answered `extractor_unavailable` with the chain's internal label inside the sentence — `the Fallback(MinerU service+MinerU service) upstream is unreachable or returned an error`, or `Fallback(SmartRouter(unpdf+openai/gpt-4.1-nano)+unpdf)` — because a composite stamped its `Fallback(…)`/`SmartRouter(…)`/`Hybrid(…)` label into the error it built from its causes. Composite extractor errors now carry the plain names of the services that actually failed, read back from the causes themselves, so two dead MinerU slots read "the MinerU service upstream is unreachable or returned an error" and a failing `smart` chain names `MinerU service` (or the configured vision model) instead of the nested label. Single-extractor wording, the `422`/`502` codes and the `{error, detail}` body shape are unchanged, and operator logs keep the composite labels they already had. (#1226)
+- **The gateway and the daemon flush their telemetry observer on a graceful shutdown.** A long-running `rantaiclaw gateway` or `rantaiclaw daemon` never called `Observer::flush`, so metrics and spans recorded since the last OpenTelemetry export were lost on every SIGTERM or supervisor stop. The flush now runs once where each process owns its observer, after serving has stopped: at the end of a gateway run (after the config reloader is cancelled and the tunnel is down), after the daemon's drain once every supervised component is down — which also covers the cron scheduler and the heartbeat worker, whose aborted clones cannot flush themselves — and at the end of a channel runtime's teardown for the `channels` server and the TUI-hosted runtime. A repeated flush of the same shared observer is harmless for OpenTelemetry and a no-op for Prometheus. The standalone gateway's webhook dispatch now records through that same flushed observer instead of a private one that was never flushed. (#1225)
+- **An unknown knowledge-base group is refused on every door.** `rantaiclaw kb search --group <id>`, `rantaiclaw kb graph --group <id>`, `GET /api/v1/kb/groups/{id}/documents`, `POST /api/v1/kb/search` with an unknown `groups` id and `GET /api/v1/kb/graph?group=<id>` all answered an empty result with exit `0` / `200` for an id no group uses — reading as "an empty group" to a caller that checks only the status. Each door now answers the existing not-found error naming the group before any embedding call: a TOON `error[not_found]` block with exit `1` on the CLI, a `404` body on HTTP. `kb ingest --group` (which takes group names), the group CRUD routes and the upload route already refused. A group that exists but is empty still answers its normal empty result. (#1224)
+- **A failed knowledge-base re-extract keeps the document's old entity graph.** `POST /api/v1/kb/documents/{id}/re-extract` (and the same step behind `kb ingest`) deleted a document's stored entities and relations before asking the model for new ones, so a chat-endpoint outage answered `502 extraction_failed` and wiped the document's graph to zero in the same stroke. Extraction now completes before the store is touched: a wholly failed run answers 502 with the old graph intact — the retry the 502 promises is a real one — and a successful re-extract still replaces the old graph completely. (#1223)
+
+## [0.37.0-alpha] — 2026-11-25
+
+Sync chat and config-model answers no longer carry a provider id's userinfo or query, and a rejected key now reads as a rejected key on the knowledge base CLI, in cron which records one failed run per click, and on the console. Unknown channel and cron ids exit non-zero, and OpenTelemetry posts each signal to its own path with a one-shot `agent -m` run flushing before exit. A `custom:` base with a query now reaches the right path.
+
+**Rolls back to v0.36.0-alpha without a manual fix.** The config schema stays at **40** and the sessions store stays at **3**, so a config and a sessions file that this binary writes load on v0.36.0-alpha. No migration runs on the first start.
+
+### Security
+
+- **The sync chat answer and the config model answer no longer carry a provider id's userinfo or query.** `POST /api/v1/agent/chat` without an SSE `Accept` answers `provider` as `/status` shows it, and `PUT /api/v1/config/model` answers `default_provider` and its no-key `warning` the same way. A client that sends the redacted form back still resolves to the configured provider, and the second turn of a chat reaches the same endpoint with the stored key. `/config` and `/secrets` are unchanged.
+- `url` 2.5.9 fixes RUSTSEC-2026-0592: `Url::origin()` overflowed the stack on nested `blob:` URLs in 2.5.8. `form_urlencoded` moves from 1.2.2 to 1.2.3 with it.
+
+### Fixed
+
+- **`rantaiclaw kb` prints `provider_auth_failed` for a rejected key, and never prints an upstream body.** An embedding or chat endpoint that answers `401` or `403` made every `kb` command print `internal,embedding api error: status=401 body=…`, putting the upstream body — which can echo the credential back — on stdout. Those two statuses now print the `provider_auth_failed` code and the fixed sentence the gateway answers, then exit `1`, and the sentences live beside the unreachable-upstream sentence so the gateway and the CLI share one wording. Any other upstream error status now prints the `embedding_upstream`/`chat_upstream` code with the service and the status alone — the `internal` arm kept printing the body for those — and no `kb` command prints an upstream body or URL anymore.
+- **One manual cron run of an agent job records one failed run for a rejected key.** The scheduler retried a provider `401`/`403` like any other failure, so one Run click (or one scheduled tick) recorded `scheduler_retries + 1` identical failed runs, each re-sending the same rejected credential. A provider-auth failure now stops the retry loop after that attempt, manual and scheduled alike; every other failure keeps its retries.
+- **The memory 502 for a rejected embedding key names the embedding provider, not `openai`.** The memory store serves any configured OpenAI-compatible endpoint through one hardcoded transport whose id is `openai`, so a `custom:` endpoint's 401 read "provider openai rejected the credential". The sentence is now "the embedding provider rejected the credential (HTTP 401)"; provider-id sentences on the chat, cron and MiniMax paths are unchanged.
+- **KB extractor errors name the service, not a Rust type name.** The `extractor_unavailable` detail said `the VisionImageExtractor extractor upstream is unreachable or returned an error`, and a MinerU outage read `Fallback(MineruExtractor+MineruExtractor)` the same way. The labels are now `vision service`, `MinerU service` and `OCR service`, and the detail reads "the vision service upstream is unreachable or returned an error".
+- **A `custom:` provider base URL with a query string reaches the right path.** URLs were built by appending to the whole base, so `custom:http://host/v1?key=abc` requested `/v1?key=abc/chat/completions`, `/v1?key=abc/models` and `/v1?key=abc/responses` and got 404s. The chat, model-list and responses URLs now append to the base's path, keeping the query and the userinfo where they belong; a base without a query builds byte-identical URLs, and the Bearer credential a request sends is unchanged.
+- `rantaiclaw channel add <type>` and `rantaiclaw channel remove <name>` now exit non-zero and name the value when it is not in the channel catalog. A catalog value still prints the guidance and exits 0.
+- `rantaiclaw cron runs <id>` now exits non-zero with the not-found error when no job has that id, instead of printing an empty history and exiting 0. The gateway's `GET /api/v1/cron/{id}/runs` keeps reporting an empty history.
+- OpenTelemetry (`observability-otel`) posts traces to `<otel_endpoint>/v1/traces` and metrics to `<otel_endpoint>/v1/metrics`. Both used to post to the bare endpoint. A value that already ends with the signal path is used as it is.
+- A one-shot `agent -m` run flushes its spans and metrics before it returns, so the OTel collector receives the run's data.
+
+## [0.36.0-alpha] — 2026-11-22
+
+The provider-key release. A provider id or endpoint URL no longer carries its userinfo or query at
+any sink: logs, metrics, error bodies, `/status`, `/doctor`, the knowledge base and the onboarding
+refresh line. A provider that rejects the key answers `502 provider_auth_failed` on every route
+that calls it, and the console says the key was rejected instead of reporting an outage. A single
+Enter in the TUI runs a partial command only when that command is read-only. The console pin moves
+from `v0.3.32` to `v0.3.33`.
+
+**Rolls back to v0.35.0-alpha without a manual fix.** The config schema stays at **40** and the
+sessions store stays at **3**, so a config and a sessions file that this binary writes load on
+v0.35.0-alpha. No migration runs on the first start.
+
+### Security
+
+- `POST /api/v1/providers/{id}/models/refresh` no longer prints a `custom:` provider id with its userinfo or query to stdout, which is the daemon's journal under systemd. The "Refreshed ... model cache" line, the stale-cache fallback line and the empty-list error now show the id without them.
+- **GET /api/v1/status and GET /api/v1/doctor no longer answer the userinfo or the query of a provider id or endpoint URL.** The status `provider` is the id without them, and every string in the doctor answer is scrubbed the same way. A client that sends that redacted id back to the models, refresh, chat or config model routes gets the configured provider, or a 400 when the redacted form matches more than one configured provider. /config and /secrets are unchanged.
+- The email channel uses `lettre` 0.11.24, which fixes six advisories in 0.11.23 (RUSTSEC-2026-0560 to RUSTSEC-2026-0565). The one that reaches RantaiClaw directly is RUSTSEC-2026-0560: on a STARTTLS connection (port 587, the default for `starttls_relay`), a man-in-the-middle could append forged replies to the cleartext `STARTTLS` answer and make a rejected message look accepted. The others cover SMTP command injection through bare LF or CR, an address with a quoted local part sent to a different mailbox, and panics or unbounded memory on a malicious server's reply.
+- The CI security audit waives six RustSec advisories until 2026-12-15, each with its reason in `deny.toml` and `.github/workflows/sec-audit.yml`. RUSTSEC-2026-0543 and RUSTSEC-2026-0555 flag `chrono` 0.4.45 and `chrono-tz` 0.10.4 as unmaintained, with no patched version. RUSTSEC-2026-0545, -0546, -0547 and -0548 affect `zip` 8.6.0, which only `docx-rs` reaches, behind the opt-in `kb-office` feature. No code in `src` calls the affected APIs. No crate is bumped for these waivers.
+- Log lines, observer events and metric labels no longer carry the userinfo or the query string of a provider id or endpoint URL; gateway error bodies and KB errors no longer carry them either. A KB embedding or chat call that gets no response now answers `502 upstream_unreachable` instead of `500 internal_error`, and the KB CLI prints a fixed line for it. One limit: a password with an unescaped `/`, `<`, `>`, `"` or backtick, which RFC 3986 does not allow in userinfo, can still be cut short in a log line; percent-encode such characters.
+
+### Fixed
+
+- **A `custom:` provider id is printed without its userinfo or query.** A `custom:` endpoint can
+  carry a password or a key in its URL. The failover notice, which is printed, and the provider
+  log fields now show the id without them.
+
+- **A provider's rejected key answers `502 provider_auth_failed` on the chat routes, the `POST /webhook` and `POST /triggers/{path}` doors, the KB search, ingest (for a rejected embedding key only) and re-extract routes, the `POST /api/v1/memory` write, and the cron run of an agent job.** The webhook and trigger doors answered `500` before, so a caller could not tell a wrong key from a provider that failed for its own reasons. The chat and cron answers name the provider id and the upstream status, the KB answers name only the service, and no answer carries the upstream body or the key. A memory write with a rejected embedding key stores no note, and the `memory_store` agent tool returns an error where it used to save the note without a vector. An embedding outage that is not a rejected credential still degrades to a note without a vector. Memory search (`GET /api/v1/memory?q=`) keeps keyword-only results with `200` by design, because a failed recall would read as "the agent has no memory".
+
+- **`PUT /api/v1/config/knowledge` uses the probe of `kb enable`.** The probe refuses the request
+  with `400` when the embedding endpoint answers with an error status, such as a rejected key, when
+  it answers with vectors of a size other than `KB_EMBEDDING_DIM`, or when it cannot be reached. A
+  refused request writes no key.
+
+- **`rantaiclaw kb enable` leaves the knowledge base enabled when it says it did.** With the
+  embedding key only in `KB_EMBEDDING_API_KEY`, `kb enable` printed "knowledge base activated"
+  while `config.toml` kept `enabled = false`: the key already turns the knowledge base on at load,
+  and the config saver drops a value equal to what the environment produced. `kb enable`,
+  `kb disable` and the TUI `/kb` command now write through a config loaded without environment
+  overrides, read the file again, and report the value it holds. `kb disable` says when a key
+  still in the environment keeps the knowledge base on.
+
+- **`kb enable` checks the embedding endpoint before it enables.** It embeds one short string and
+  refuses, with exit `1` and nothing written, when the endpoint is unreachable, rejects the key,
+  or returns vectors of a size other than `KB_EMBEDDING_DIM`. The message names both sizes. The
+  `PUT /api/v1/config/knowledge` probe now runs the same check.
+
+- **`kb re-embed --dry-run` makes no embedding call.** It called the paid endpoint for every page
+  and then counted the chunks as re-embedded. A dry run now counts the chunks a real run would
+  re-embed in `would_re_embed` (`chunks_would_re_embed` on `POST /kb/re-embed`), leaves
+  `re_embedded` at `0`, and both the CLI output and the gateway answer carry `dry_run`.
+
+- **Pairing no longer switches the knowledge base off for the running gateway.** Persisting the
+  paired token reloaded the config from disk without the environment overrides and put that copy
+  in place of the running one, so an embedding key supplied only through `KB_EMBEDDING_API_KEY`
+  was gone from the running config, and every `/kb/*` route answered `503 kb_disabled`, until the
+  file watcher reloaded the config. The overrides are applied again before the swap.
+
+- **`GET /config/knowledge`, `kb status` and `/kb` agree on where the embedding key comes from.**
+  The gateway did not count `OPENROUTER_API_KEY`, which the embedder uses, so it reported
+  `source: "none"` while `kb status` said `openrouter_env`. All three use one resolver now, and
+  the gateway reports `openrouter_env` too. `PUT /config/knowledge {"enabled": true}` now also
+  activates the knowledge base when the key is only in `OPENROUTER_API_KEY` or
+  `KB_EMBEDDING_API_KEY`, where it answered `400` before. The activation probe sends the key the
+  embedder would send, and `embedding_configured` in the answer counts an environment key.
+
+- **A corrupt document upload answers `422 unprocessable_document`, and an extractor outage
+  answers `502 extractor_unavailable`.** `POST /kb/documents` answered `500 internal_error` for
+  both. A new `ExtractorUnavailable` error separates a down MinerU, OCR or vision service from a
+  file the extractor could not read; when two extractors both fail, the answer is a `502` if
+  either failure was an outage. The `502` names the extractor and leaves out the upstream's
+  response body. A vector size that disagrees with the store answers `409 dimension_mismatch` with
+  both sizes. A missing vision API key in the PDF vision extractor is a configuration error (`400`)
+  instead of an extraction failure.
+
+- **KB error messages no longer carry a run of spaces.** The unknown-extractor, unimplemented
+  intelligence-resolution, embedding-dimension and `kb_disabled` messages, and the `kb enable`
+  no-credential message, held the indentation of the source line they were written across.
+
+- **Editing a skill's `SKILL.md` reaches the agent in a running TUI.** The skills watcher
+  compared the set of skill names, so an edit that kept the name refreshed the `/skills` picker
+  but sent no agent reload and no channel restart, and the model kept the old instructions until
+  the TUI restarted. The comparison now covers each skill's description, tools and body, and a
+  content change triggers the same agent reload and channel restart a new or removed skill does.
+  A change that leaves every skill as it was still rebuilds nothing. Only the TUI watches the
+  skills directories: a daemon that runs without a TUI keeps the skills it loaded at start until
+  it restarts.
+
+- **The starter pack is seeded only into a profile that has no skills, and `setup skills` asks
+  only when the answer changes something.** The TUI installed the starter pack on every start
+  although its comment said "if the skills directory is empty". A pack skipped in `setup skills`
+  came back on the next start, and `setup skills` asked "Install the starter pack?" about a pack
+  that was already on disk. The TUI now seeds only when the profile's `skills/` directory holds
+  no skill. `setup skills` reports "Starter pack already installed" and asks nothing when all five
+  skills are present, asks about the missing ones by name when some are, and counts in its
+  summary only what the run installed. The non-interactive `setup` section still installs the
+  pack unconditionally.
+
+- **A config write with a misspelled or unknown field is refused instead of reported as saved.**
+  Every config write body (`PUT /config/model`, `/config/autonomy`, `/config/knowledge`,
+  `/secrets`, `POST /config/mcp_servers/{name}` and the Telegram, Discord, Slack, Lark and
+  WhatsApp Web connect routes) dropped unknown keys silently, so `PUT /secrets` with `api_kee`
+  saved nothing and answered `{"ok":true}`. These bodies now reject an unknown field with a `400`
+  that names it, in the same error shape as the other config refusals. The console sends no field
+  these routes lack, and `max_cost_per_day_cents` stays accepted on the autonomy route. A body
+  that is not valid JSON gets the same `400` instead of a plain-text answer. The check runs before
+  the bearer check, so an unauthenticated client that sends such a body sees the `400` where it
+  saw the `401`.
+
+- **A config write that names nothing to change answers `400 nothing_to_apply`.** `PUT /secrets`
+  with `{}` changed nothing, saved the file and answered success. The same holds for
+  `PUT /config/model`, `/config/autonomy` and `/config/knowledge`. An empty string is still a
+  field, so `{"api_key":""}` clears the key. The channel connect routes are unchanged, because an
+  empty body there can be an allowlist-only update.
+
+- **A provider that rejects the credential answers `502 provider_auth_failed`, not `500`.** A
+  chat turn whose provider answered `401` or `403` came back as `internal_error` with the raw
+  attempt log. The retry wrapper now keeps the rejection as a typed error, and both chat routes
+  say which provider refused and with which status. The body carries neither the credential nor
+  what the provider wrote. The streaming route has no status line to change, so its `error` event
+  message starts with `provider_auth_failed:` when the rejection happens while the turn runs, and
+  names the provider and the status.
+
+- **`/metrics` says a restart is needed after a reload switches the backend to prometheus.** The
+  observer is built once at startup and shared with the channels, cron and heartbeat, so a reload
+  cannot swap it, yet the reload logged success and `/metrics` kept answering "Prometheus backend
+  not enabled". A reload that changes `observability.backend` now logs a warning, and `/metrics`
+  answers `restart required to enable prometheus` while the file asks for prometheus and the
+  running observer is another one.
+
+- **Deleting something that does not exist answers `404 not_found`.** `DELETE
+  /config/mcp_servers/{name}` for a name that is not configured answered `200` with
+  `removed:false` and rewrote the file. `DELETE /kb/groups/{id}` for an unknown group answered
+  `200` with `deleted:false`, and `DELETE /kb/groups/{id}/documents/{doc}` for a document that is
+  not in the group answered `200` with `ok:false`. All three now answer `404` and save nothing.
+
+- **`rantaiclaw cron run` exits non-zero when the job fails or the security policy refuses it.** It
+  printed the report and exited `0` in both cases, so a script could not tell that the job did not
+  run. The report is still printed, and the command now also returns an error naming the job.
+
+- **A heartbeat interval below 5 minutes is reported as the 5 it becomes.** `heartbeat.interval_minutes`
+  below the minimum of 5 was raised without a word, and `rantaiclaw status` printed the configured
+  value ("every 1min"). The daemon now logs one warning at startup that names the configured and the
+  effective value, `status` prints the effective interval, and the field's schema description states
+  the minimum. The minimum and the default are unchanged.
+
+- **`rantaiclaw setup mcp` starts a server before it registers it.** The setup path wrote a curated
+  server into `config.toml` without the startup check the terminal flow runs, so a server whose
+  `uvx` or `npx` command could not start was registered and failed at the first agent run. A server
+  that does not answer the startup check is now not registered and is listed as not set up, with the
+  reason.
+
+- **`rantaiclaw doctor models --provider <name>` names the provider when the probe fails.** The error
+  said "Model probe failed for target provider". It now reads "Model probe failed for provider
+  '<name>'" and points at the per-provider result above it.
+
+- **A failed `rantaiclaw agent -m` turn no longer leaves an untitled, unended session.** The early
+  return on the turn's error skipped the title and the end timestamp, so `session list` showed an
+  open "(untitled)" row for every provider error. The session is now titled from the message and
+  ended whether the turn succeeds or fails, and the turn's error is still returned.
+
+- **The channel setup wizard says what the connection test observed.** The wizard no longer
+  answers every failed connection test with "check your token". It tells an HTTP 401 or 403, which
+  means the service rejected the credential, apart from any other HTTP status and from a transport
+  error, and prints the status or the cause. It never prints the token or the request URL, because
+  the Telegram URL carries the bot token.
+
+- **`gateway --help` and `daemon --help` say that a public bind needs `gateway.allow_public_bind`.**
+  The help suggested `--host 0.0.0.0`, which the gateway refuses to start with unless
+  `gateway.allow_public_bind = true` is set. The help also names `gateway.require_pairing`.
+
+- **A shell command denied at the approval prompt says it was denied.** After a human answered no
+  (or the prompt timed out), the tool error repeated the policy text raised before the prompt:
+  "Command not allowed by security policy" or "Command requires explicit approval
+  (approved=true)". The model read a one-off refusal as a standing rule, or as an invitation to
+  retry with a flag it cannot set. The error now names the program that was denied:
+  "`<program>` was denied at the approval prompt". A command the policy blocks outright, with
+  nobody asked, keeps the policy text.
+
+- **`pdf_read` output starts with the document's text.** The extractor's leading blank lines and
+  spaces reached the output, and `max_chars` counted them as text. They are dropped before the
+  emptiness check and the truncation. `kb ingest` extracts through its own path and is unchanged.
+
+- **One Enter on a partial command runs it only when the command is read-only.** `/new`, `/quit`,
+  `/retry`, `/stop` and `/undo` run only when typed in full. A partial that matches several
+  commands, such as `/u` (`/undo` and `/usage`), completes the name and waits for a second Enter.
+  A partial that matches exactly one read-only command, such as `/stat`, runs it on one Enter.
+
+- **`/insights --days N` honors the window.** The argument was ignored: the panel counted the 100
+  newest sessions whatever their age. `--days N` now counts the sessions that started in the last
+  N days, and `/insights` with no argument counts every session, past the old 100-session cap.
+  A value that is not a positive whole number, or any other argument, answers with the usage
+  line. The `insights` CLI command is unchanged.
+
+- **A failed extraction says whether the document or the extractor failed.** When the primary
+  and the fallback extractor both fail, the error keeps both causes. When the primary is down
+  and the fallback fails too, the answer is an unavailable extractor, not an unprocessable document.
+
+- **Image ingest answers `502 extractor_unavailable` when the vision service is down.** The body
+  no longer carries the upstream URL. A malformed vision answer is an upstream failure too, and so
+  is a 5xx that remains after the retries are used up. A 4xx stays a `chat_upstream` answer.
+
+- **`kb ingest` names the failure it hit.** A corrupt file prints `unprocessable_document`, and a
+  down extractor prints `extractor_unavailable`. Both exit with code 1. Other failures keep their
+  current answer.
+
+- **The skills section's headless hint names only flags that exist.** The hint names
+  `--non-interactive`, not the removed `--starter-pack` and `--skip`. The skills
+  section of the wizard now runs when the starter pack is only partly installed, and it installs
+  only the missing skills.
+
+## [0.35.0-alpha] — 2026-11-16
+
+The login-removal and approval release. Six subscription logins are gone and RantaiClaw uses API
+keys only, a TUI approval is answered only by a deliberate action, a channel `/approve` answers one
+call and `/allow` answers until the daemon restarts, and the console pin moves from `v0.3.31` to
+`v0.3.32`, which lists the `webhook` channel as served by the gateway.
+
+**Rolls back to v0.34.0-alpha without a manual fix.** The config schema stays at **40**, so a
+config this binary writes loads on v0.34.0-alpha. The sessions store moves from version **2** to
+**3** on the first start: the `sessions` table is rebuilt so that deleting a session that has forks
+clears the fork's `parent_session_id` (`ON DELETE SET NULL`) instead of failing. The column set is
+unchanged, and v0.34.0-alpha does not compare the stored version with its own, so it keeps reading
+and writing the file. Rolling back further, to v0.33.0-alpha or earlier, still needs the steps in
+the 0.34.0-alpha section. The first start of this build deletes the stored subscription login
+files, and a rollback does not restore them, so an operator who used one of those logins signs in
+again on v0.34.0-alpha.
+
 ### Changed
+
+- **CI runs the test suite in parallel.** The Test job ran `cargo test --locked --workspace --
+  --test-threads=1`, a flag that serialized the whole suite because tests clobbered each other's
+  environment. The environment writers now hold one crate lock (`src/test_env.rs`), and the tests
+  that share process state take a lock in the test code: the ones that reach the process-global
+  extraction slot (`kb::extract::inbound`) take a dedicated test-only lock (`src/test_slot.rs`), and
+  the ones that read or write the process-global proxy state take one of their own
+  (`src/test_proxy.rs`); the ones that read or write the process-global auto-start state take a
+  third (`src/test_autostart.rs`). The Test job runs `cargo test --locked --workspace` now. A test
+  that needs the process to itself takes a lock in the test code, never a CI flag.
+
+- **The integration tests build as one binary.** The 44 files under `tests/` were 44 separate
+  test binaries, and each one linked the whole `rantaiclaw` library plus its dependency tree
+  again. They are now modules of a single binary, `tests/it/main.rs`, declared explicitly in
+  `Cargo.toml` (`autotests = false` plus one `[[test]]` entry), so the suite links once and the
+  test compile step no longer pays for 44 copies of the library. Run one file's tests with
+  `cargo test --test it <file>::` — for example `cargo test --test it schema_drift::`. The
+  tests and their assertions are unchanged. The tests in the 43 non-KB files gain the module
+  prefix of the file they live in — `schema_drift::…`. The KB tests are the exception: they
+  print exactly as they did before, because the file module `kb` carries the same name the old
+  `tests/kb.rs` crate root's inner `kb` module had. The shared helper's own unit test,
+  `common::tests::acquire_points_config_dir_at_the_guards_tempdir` in `tests/it/common/mod.rs`,
+  also prints without a file prefix, as it did before. Two `snapshots`
+  directories exist afterwards: `tests/it/snapshots/` holds insta's snapshots, whose file names
+  carry the `it__` prefix insta derives from the new module path, and `tests/snapshots/`
+  still holds the six `persona_*.snap` files, which a local helper reads through the manifest
+  path and which therefore keep their old names and location. Because the suite now shares
+  one process, the per-file process-global locks became one shared lock for the whole binary.
+
+- **The binary links the library instead of compiling a second copy of it.** `src/main.rs` used to
+  declare 33 of the library's modules again, so the binary compiled its own copy of almost the
+  whole tree and the tree was built twice per profile. The binary now reaches library code only
+  through `rantaiclaw::`, so the source compiles once per profile and build and test time drop.
+  Every `static`, `OnceLock` and `LazyLock` in the tree used to exist twice in the running
+  binary, so state reached through `crate::` and state reached through `rantaiclaw::` lived in
+  separate registries and caches; they are now one. The commands, flags, help text, exit codes and
+  output are unchanged.
+
+- **The Docker `:latest` tag moves only when the release is the highest version tag.** A release
+  used to move `:latest` on every publish, so re-running the publish for an older release, for
+  example to retry its image push after a newer release had shipped, pointed `:latest` back at the
+  older one. `pub-release.yml` now lists the `v*` tags on origin and adds `:latest` only when the
+  release tag is the highest by version, where a bare `v0.35.0` is above `v0.35.0-rc.1` and
+  `v0.35.0-alpha`. An older release still gets its `:vX.Y.Z` and `:sha-<12>` tags. If the tag list
+  cannot be read, the run leaves `:latest` unchanged and prints a warning.
+
+- **The Docker `:latest` tag now names the most recent release, and `main` is published nightly as
+  `:edge`.** Until now every push to `main` built and published a Docker image, and `latest`
+  followed `main` — so `latest` named unreleased code, and `docker pull
+  ghcr.io/rantai-dev/rantaiclaw:latest` could install a commit that was never released. A release
+  moves `latest` now: `pub-release.yml`'s publish job tags the release image as `:vX.Y.Z`,
+  `:sha-<12>` and `:latest`, and a verification-only dry run never reaches that step. Until the
+  next release publishes it, the registry's `latest` still names the last `main` build from
+  before this change. `main` is no longer built on every push — it is built once per night and
+  published as `:edge` plus its `:sha-<12>` tag. `:edge` is unreleased code and can break, so
+  pull `:latest` for a released build and `:vX.Y.Z` to pin one. Every published image keeps its
+  `:sha-<12>` tag, and a Dockerfile change in a pull request is still smoke-built.
+
+- **The `webhook` catalog row now says what it is.** The row carried `under development`, so the
+  console listed the webhook as locked and the TUI roster called it "not started", although the
+  route ships and answers requests. The catalog gains a third support value, `served by the
+  gateway` (wire value `gateway_served` on `/api/v1/channels`). It is not a maturity rung. It
+  marks a row with no `Channel` implementer whose route the gateway serves itself. The TUI
+  /channels panel lists it in its own bucket. Nothing about `/webhook`'s behavior changes. The
+  factory, the cron gate and the setup prompt all read `channel_is_usable`, which is untouched,
+  so the webhook stays not usable and locked channels stay locked. The `channel` and `channel add`
+  help texts now say "Channel types:" instead of "Supported channel types:", which claimed a
+  support commitment the catalog does not carry for most of the list.
 
 - **The bundled SQLite moves from 3.50.2 to 3.53.2, and matrix-sdk moves from 0.18 to 0.19.1.** The
   `rusqlite` crate moves from 0.37 to 0.40.2, and `libsqlite3-sys` from 0.35 to 0.38.2. The
@@ -21,6 +372,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The waivers for RUSTSEC-2026-0194, RUSTSEC-2026-0195 and RUSTSEC-2026-0381 are removed too, but
   this move does not cause that: the lock already holds quick-xml 0.41.0 or later, and the advisory
   database lists webpki-roots 0.26.11 as unaffected.
+
+- **The SSH client library `russh` moves from 0.63 to 0.65.** It is the SSH transport of
+  the `remote-install` feature, which is in the default feature set.
+
+- **The IMAP client `async-imap`, used by the email channel, moves from 0.11 to 0.12.**
+
+- **Routine dependency group updates landed.** OpenTelemetry (3 updates), 13 Rust crate updates, 7
+  GitHub Actions updates, and the `distroless/cc-debian13` base image digest. None of them changes a
+  config key or a default.
 
 ### Removed
 
@@ -96,7 +456,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs on every start and is idempotent, so only the first start after an upgrade has anything
   to remove: `auth-profiles.json`, `auth-profiles.lock` and `auth-openai-pending.json` in the
   active profile's config directory, and `access-token` and `api-key.json` in the `copilot`
-  subdirectory of the OS platform config directory. Each removed file gets one log line naming
+  subdirectory of the platform config directory (`$XDG_CONFIG_HOME/rantaiclaw/copilot/` on
+  Linux, `~/Library/Application Support/rantaiclaw/copilot/` on macOS, and
+  `%APPDATA%\rantaiclaw\copilot\` on Windows). Each removed file gets one log line naming
   the path and nothing else — the file held a credential, and a log is the wrong place for one.
   A file that cannot be removed is left in place and reported by `rantaiclaw doctor` as
   `config.legacy_logins`. `~/.gemini/` and `~/.qwen/` belong to other CLIs and are left alone.
@@ -106,6 +468,166 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **No config key and no default changed, so the config schema stays at version 40.**
 
 ### Fixed
+
+- **A config reload no longer removes a proxy variable the operator set in their own shell.** With
+  `[proxy] scope = "environment"` and the proxy URL coming from the operator's shell, the process
+  wrote the variable back and remembered the key as its own. The next load in the same process read
+  that key as "not a user signal", fell back to the file's `enabled = false`, and cleared the
+  variable — so the operator's `HTTP_PROXY` was removed from the process environment, and every
+  child process (the shell tool) lost it too. The bookkeeping now remembers the value each
+  variable held before the process first wrote it: a later load reads that remembered value as the
+  operator's signal, and clearing the proxy puts the operator's own variable back instead of
+  removing it. Because that remembered value is the signal every load reads, a proxy URL from the
+  operator's shell now keeps precedence over one written in `config.toml` on every load, where the
+  file used to win from the second load on. A variable the process wrote itself, over an operator
+  who had set nothing, is still removed and still never turns a disabled proxy back on. The daemon
+  hot-reload, the cron reload, the console config write and the TUI reload all go through this path.
+  The proxy tool's own "remove the proxy variables from this process" action still removes them, and
+  forgets what they held, so a later clear does not bring them back. No config key and no default
+  changed, so the config schema stays at version 40.
+
+- **A TUI approval prompt is answered only by a key pressed while its pane is on screen.** The
+  setup overlay, first-run wizard, list picker and info panel each replace the whole frame, the
+  approval pane included, but the answer keys were read before these four views saw a key. A
+  prompt that arrived while one of them was open, or was already waiting when it opened, could
+  therefore be answered without the operator seeing it: a `y` typed into a picker filter answered
+  "yes (session)" for a command never shown, the Esc that closes a picker denied the request and
+  cancelled the turn while the picker stayed open, and a `y` or `n` typed into a setup prompt, an
+  API key for instance, answered it. These four views now receive the answer keys (`y`, `n`, `F2`
+  and `Esc`), so a key pressed in one of them never answers the prompt, and the prompt stays
+  pending. Ctrl+C and Ctrl+D still quit from them. The login gate already received every key, so
+  its defect was only that it hid the pane with no notice. Every view that hides a waiting prompt now shows a one-line notice
+  on the last row of the screen, "Approval waiting, answer it once this view is closed." Closing
+  the view brings the pane back. The same condition decides what the frame draws and whether a key
+  can answer, so the two cannot disagree. `/allow` and `/deny` and the keys while the pane is on
+  screen are unchanged. The command preview in the pane is cut to one row ending in `…` when it
+  does not fit, where a long command used to wrap and push the row of answer keys out of the pane.
+  The cut keeps the start of the command, so the end of a long command is not shown in the pane.
+  The scrollback line written when the request arrived has the full command.
+
+- **The TUI approval prompt now shows when its answer keys are off, and no hint offers a key that is
+  off.** An answer key counts only into an empty composer, but the composer is hidden while the
+  prompt is up, so text left in it (a message typed before the prompt opened) made `y`, `F2` and
+  `n` do nothing with no sign of why, and the request waited unanswered. With text in the composer
+  the pane now shows that text on one row (newlines as a marker, cut to the pane width) and says
+  `y/F2/n off`, naming the way out: clear the text with Backspace or Ctrl+U, then answer. `Esc`
+  keeps its chip because it still denies. The chip letters are now lowercase `y` and `n`, because
+  only the unmodified key answers: `Shift+Y` types into the composer.
+  The chips at a risk gate now say what the answer grants. At medium risk `y` reads `yes (session,
+  medium risk)` and `F2` reads `same, not saved`. At high risk `y` reads `yes (this run only)`,
+  because that answer holds nothing afterwards, and `F2` reads `same, not saved`. The
+  unallowed-command prompt keeps `yes (session)` and `always: any <command>`. The pane title no
+  longer ends in a bare `from` when the request has no channel. The scrollback line written when a
+  request arrives no longer lists the answer keys. It is written once, possibly while the composer
+  holds text, so the pane is the live guide. Which key answers in which state is unchanged. No
+  config key or default changes, so the config schema stays at version 40.
+
+- **Two setup paths no longer accept a removed login (`copilot`, `openai-codex`/`codex`, the Qwen
+  Code and MiniMax OAuth names) without naming the replacement.** A removed login name still builds
+  a provider that refuses every request, so the build checks in these paths passed it and the
+  install failed only on the first chat. `rantaiclaw onboard --provider <name>` now exits with the
+  replacement (for `codex`, the `openai` provider with `OPENAI_API_KEY`) before it creates the
+  config directory or writes `config.toml`. The TUI `/model` switch shows the same text, and the
+  provider, the status bar and the config file keep what they had. The same refusal applies when the
+  removed login arrives as the credential. `rantaiclaw onboard --provider qwen --api-key qwen-oauth`
+  used to save `qwen-oauth` as the API key, and so did a typed `qwen-oauth` or `minimax-oauth` in
+  `rantaiclaw onboard --interactive`, in `rantaiclaw setup provider` and in the TUI provider setup
+  (including its custom endpoint step). All four now refuse it with the replacement and save
+  nothing. The console `PUT /api/v1/config/model` is unchanged: it still saves and returns a
+  warning that names the replacement, and no other path that stores a credential changes. No
+  config key or default changes.
+
+- **Approval replies name what the owner typed and what was ignored, and the channel docs list the
+  forms each approval relay accepts.** `yes brew --persist` or `ok brew --persist` answered
+  "`/approve` saves nothing" although the owner had not typed `/approve`; the note now names the
+  verb and the flag as typed. On the risk gate, `/allow brew --persist` and `Y brew` gave a session
+  grant (medium risk) or a grant for this run (high risk) without saying that the persistent request
+  was not applied. The reply now says the gate does not save it, and a one-call reply there no
+  longer suggests `/allow brew --persist` as the way to persist.
+  `docs/reference/channels.md` claimed `/approve`, `y`, `yes` and `ok` work on both relays and that
+  tool approvals resolve only by handle or tool name. A table now lists each form per relay,
+  including the bare verbs (with the exactly-one-pending-in-this-chat condition) and bare `allow`,
+  which covers one call. No config key or default changes.
+
+- **The MCP console API's inline-script rule now reads environment variables and the options of
+  `npx`/`npm`, and no longer refuses four launchers it should accept.** Through
+  `POST /api/v1/config/mcp_servers/{name}`, an entry could still run code in these shapes:
+  `env: {"NODE_OPTIONS": "--import=data:text/javascript,…"}` on `npx -y pkg`, the same variable as
+  a `NAME=value` word of `env … npx -y pkg`, `npx -p cowsay node -e '…'` and
+  `npx --cache /tmp node -e '…'` (the option's value was taken as the package),
+  `npm --prefix /tmp x -c '…'`, `node --loader data:…` and `--experimental-loader`, `DATA:` in
+  upper case, `npx -yc '…'`, and `npx --cal '…'`. The route now refuses `NODE_OPTIONS` that holds
+  `-e`/`--eval`/`-p`/`--print`, or a `data:` module behind `--import`, `--require`, `-r` or a loader
+  flag, and `PERL5OPT` that holds `-e`/`-E` or a `-M`/`-m` that carries code. It reads the stored
+  `env` a request inherits or restores from an empty value, and the `NAME=value` words of `env`.
+  `NODE_OPTIONS` is split the way node splits it: only a space separates options, and inside
+  double quotes a backslash takes the next character literally, so `--import="d\ata:…"` is read as
+  `--import=data:…`. A package runner treats every positional argument before the `--` as a
+  candidate program, so the program behind an option's value is found whichever option it is
+  (`npx -C /tmp node -e '…'`, `npx --reg https://r.example node -e '…'`,
+  `npx --loglevel silent node -e '…'`, `npm -C /tmp x -c '…'`); a candidate named like an
+  interpreter and followed by an inline flag is refused even when it is the package's own argument.
+  `npx -pc '…'` is refused too: only an exact `-p` is `--package`, and inside a cluster it is
+  `--parseable`. `npm exe` is read as `npm exec`. `-c` is read inside a cluster, `--c` and `--c=…`
+  are refused because npm resolves them to `--call`, `--ca` and `--cal` are refused as a
+  conservative reading of `--call`, and the `data:` scheme is read in any case.
+  The candidate scan is bounded so a long argument list cannot make it expensive: an entry over 256
+  programs in its chain, or a program given more than 256 arguments, is refused with a 400 that
+  says the launch chain is too long or too complex to verify. A module that is a file
+  (`--require ./preload.js`) is still accepted. The short-option reading also stops at a letter
+  that takes a value, so `ruby -rbundler/setup server.rb`,
+  `perl -I/home/user/lib server.pl`, `python -Wignore::DeprecationWarning -m pkg` and
+  `node -rdotenv/config server.js` are accepted, while `python -Wignore -c '…'` and
+  `ruby -rx -e '…'` stay refused. A script's own flag that looks like an inline flag
+  (`node server.js -p 3000`) is still refused. `node --inspect`, `--inspect-brk` and
+  `--inspect-wait` (with or without `=host:port`) are refused, on the command line and in
+  `NODE_OPTIONS`, because they open a debugger port that takes commands from whoever can reach it.
+  A runner's argument whose last path segment is `env` is no longer refused in two cases. In the
+  first, the arguments behind it are read in full and name no program, as in
+  `npx -y @modelcontextprotocol/server-filesystem /srv/data/env`. In the second, the arguments
+  behind it cannot be read and no `-S` or `NAME=value` word follows, as in
+  `npx --prefix /srv/app/env -y pkg`. Every plain word is still checked as a candidate of its own.
+  Any other `env` candidate is still read as `env`, because npx runs a binary it finds in the global
+  bin directory, and an argument list the guard cannot read is still refused when a `-S` or
+  `NAME=value` word follows (`npx -y env -S '${P} ${A} ${B}'`). `npm_config_*` environment variables, `npx --node-options=…`,
+  Python environment variables (`PYTHONWARNINGS` with a dotted category imports a module that can
+  run the program named by `BROWSER`), `perl -d:Module;code`, `uv run`, `bun`, `php`, `pwsh` and
+  modules that run code (`python -m timeit`) are still not read: the rule is a best-effort guard at
+  the console API's write boundary, not a sandbox. Every refusal answers **400** and writes nothing.
+  No config key and no default changed, so the config schema stays at version 40.
+- **The model-routes wizard no longer saves a route to a removed login, and the legacy-login sweep
+  logs a removal it cannot make.** The wizard asked the provider factory whether a name was valid,
+  and the factory still builds a provider for `copilot`, `openai-codex`, `qwen-code` and the
+  `minimax-oauth` aliases so the daemon stays up. A route to one of them was saved without a word and
+  failed on its first request. The wizard now skips it and shows the refusal sentence, which names the
+  API-key replacement wherever there is one. Separately, the sweep that deletes the login files an
+  earlier release wrote dropped the error when a file could not be removed, for example in a read-only
+  directory, so a credential stayed on disk without a line in the start log. It now logs a WARN that
+  names the path and the error and never the file contents.
+
+- **A channel `/approve` now answers one call, and `/allow` answers until the daemon restarts.** The
+  relay parsed `approve` and `allow` as the same verb, so `/approve <command>` allowlisted that
+  basename for the life of the process: the command stayed allowed in every chat, with no prompt,
+  until the daemon restarted — while the reply said it had been added to the session allowlist and
+  the documentation said it covered one call. `approve`, `approved`, `yes`, `y` and `ok` now cover
+  exactly one call and hold nothing: no allowlist entry, no conversation grant, no disk, so the same
+  command asks again on the next call. `allow <command>` is the wider grant and keeps its meaning —
+  the basename is allowed in every chat until the daemon restarts — and `--persist` (or `Y`) still
+  writes it to disk. The reply now says which grant it made: "one call only" for a one-call answer,
+  "allowed in every chat until restart" for the session grant. Deny is unchanged and still needs no
+  owner, while both kinds of grant still do: a stranger's approval is refused and resolves nothing.
+
+- **Channel approval hints now point at `/approve`, the one-call answer.** Four texts still sent the
+  owner to `/allow`, which allows the command in every chat until the daemon restarts: a non-owner's
+  refusal ("Ask an owner to reply ..."), the same refusal for a bare `yes`, the "Still pending here"
+  list a bare `yes` gets when several shell requests are pending in one chat, and the same list in
+  the answer to a reply that matches nothing. An owner who followed the hint for a one-call question
+  granted far more than the reply asked for. All four now say `/approve <name>`. A tool approval's
+  reply also says "for one call only", like a shell approval's reply already did, so the channels
+  reference is now true for both. `/approve <command> --persist` still covers one call and saves
+  nothing, but the reply used to say nothing about the dropped flag. It now says `--persist` was
+  ignored and names `/allow <command> --persist` for the grant that survives a restart. The channels
+  reference and the approvals pillar page describe the two relays and the two verbs as the code does.
 
 - **Copying a selection in the TUI no longer puts the role label on the clipboard.** The copy took the
   pane's rendered lines, and a rendered message starts with its role label, so the clipboard held
@@ -158,13 +680,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was read as an answer: an operator typing `/allow gv1` sent the `a`, which answered the open
   prompt with `Persist` and wrote an allowlist entry to disk. An answer key now counts only when the
   composer is empty, and only when the key was not already queued in the terminal when the prompt
-  appeared — a key typed before the operator could see the prompt is not an answer to it. The
-  marker rides the one event the terminal still held, so a queued mouse move or resize cannot take
-  the next deliberate answer with it. `Persist`, the answer that writes to disk, is the `F2` key
+  appeared — a key typed before the operator could see the prompt is not an answer to it. Every
+  key the terminal still held is marked, and each marking belongs to the key it was made for, so
+  a queued mouse move or resize cannot take a queued key's marking, or the next deliberate answer,
+  with it. `Persist`, the answer that writes to disk, is the `F2` key
   instead of a letter: a function key is one no letterpress can produce, and a shifted letter cannot
   carry it either, because crossterm reports an ordinary capital `A` as `Char('A')` + `SHIFT` —
   exactly what a "shifted A" looks like, so the two cannot be told apart. `Esc` still denies, and a
   Deny still ends the turn.
+
+- **Every key the terminal still held when a TUI approval prompt appeared is marked now, not only
+  the first event.** The run loop read one event out of the terminal's queue when the prompt opened
+  and marked it, so a queue that began with a mouse move or a resize left the key behind it free to
+  answer: the operator's `y`, typed before the prompt was on screen, granted the session. The run
+  loop drains the whole queue the terminal already holds and marks every key in it, so no queued
+  key can answer the prompt, whatever its place in the queue. A marked key is still handed to the
+  app as a key event, so a queued `Enter` or slash command behaves as it did before. Events that
+  are not keys keep their normal handling and never take a queued key's marking with them, and a
+  key read after the drain is a deliberate answer, as before.
 
 - **`/allow` and `/deny` now close the approval pane.** Both resolved the request but left
   `pending_approval` set, so a dead prompt stayed over the composer after the request was already
@@ -213,7 +746,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on every run. It now requests `ghcr.io/rantai-dev/rantaiclaw`. The check stays non-blocking, and its
   warning stays until an org admin makes the package public for anonymous pulls.
 
+- **The release build for macOS on Apple silicon runs again.** The `aarch64-apple-darwin` job of
+  `pub-release.yml` asked for the `macos-14` runner, which GitHub rejected for this repository
+  (`The configuration 'macos-14-arm64-us-default' is not supported`), so the job was cancelled
+  before it started and the release and the weekly verification run could not finish. It uses
+  `macos-15` now. No source file changed.
+
 ### Security
+
+- **Answer keys act on an approval prompt only while its pane is on screen.** Before this change, a
+  `y` typed as the first letter of a picker filter, or a `y` or `n` typed into a setup prompt such
+  as an API key, answered a waiting approval prompt for a command the operator had never seen. A
+  session answer also added the command's basename to the session's runtime allowlist at the
+  unallowed-command prompt. At a risk gate it was a risk-scoped grant instead. See the Fixed entry
+  above for the rest.
+
+- **`rustix` is updated to 1.1.6 and `chacha20` to 0.10.2.** `rustix` 1.1.5 is flagged by
+  RUSTSEC-2026-0486: its xattr functions marked unwritten bytes as initialized for zero-length
+  buffers. The default build reaches it through `crossterm` and `tempfile`. `chacha20` 0.10.0 was
+  yanked upstream, so the lockfile moves to 0.10.2, which is in range of its dependents. Only
+  `Cargo.lock` changes, and the `deny.toml` entry for the yanked `chacha20` version is gone.
+
+- **The MCP console API's inline-script rule reads flag clusters, attached values and the programs
+  a package runner runs.** The rule compared whole arguments against the inline flags, so shapes
+  like these were stored and would have run: a short-option cluster (`python -Sc '…'`,
+  `node -pe '…'`, `perl -we '…'`, `ruby -we '…'`), a value attached to the flag
+  (`python -cprint(1)`), fish's own command flag `-C` and the long forms `--command=`/`--execute=`,
+  `node --import data:text/javascript,…` (`--require` and `-r` took a `data:` URL too), `npm x -c
+  '…'` (`npm x` is `npm exec`), and `npx -y node@22 -e '…'`, whose child program was resolved only
+  behind a `--`. A short option is now read as a cluster — the inline flag is caught when any
+  letter of the argument carries it, attached value or not — and, with no `--`, a package runner's
+  first positional argument is taken as the package it runs (`node@22` runs `node`) and that
+  program is checked too. Program names are compared case-insensitively, so `/bin/SH -c …` and
+  `Python3 -c …` are refused on a case-insensitive file system as well. Every refusal still
+  answers **400** and writes nothing. The legitimate launchers are unaffected — `npx -y pkg`,
+  `uvx pkg`, `node path/server.js`, `python -m pkg`, `npm run start`, `env … uvx …` and
+  `npx -- node server.js` are all still accepted — and the rule stays a guard at the console API's
+  write boundary, not a sandbox: a paired caller can still store any package through `npx -y`, and
+  a wrapped interpreter (`timeout 5 sh -c …`) is still not resolved.
 
 - **An MCP server the console adds is a program, never an inline script.** `POST
   /api/v1/config/mcp_servers/{name}` rejected a `command` that was a shell expression, and nothing
@@ -283,6 +853,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   moved to `rusqlite` 0.41.1, so the next `matrix-sdk-sqlite` release lifts the block and the
   fix is close. The advisory is accepted in `deny.toml` and the audit workflow, for review by
   2026-12-15.
+
+- **The lockfile now carries quinn-proto 0.11.19 and quinn-udp 0.5.16, which clears RUSTSEC-2026-0523,
+  RUSTSEC-2026-0524 and RUSTSEC-2026-0538.** Both crates are optional dependencies of reqwest's
+  `http3` feature, which no build enables, so no shipped binary changes. The update also drops the
+  Windows-only entries that only quinn-udp 0.5.14 referenced.
+
+- **The advisory `RUSTSEC-2026-0441` (`pin-utils`, unmaintained) is accepted with a reason.** It is a
+  notice, not a vulnerability. No patched version exists, and the crate is a compile-time helper
+  that a lockfile bump cannot remove. The waiver is recorded in `deny.toml` and in the audit
+  workflow.
 
 ## [0.34.0-alpha] — 2026-11-05
 

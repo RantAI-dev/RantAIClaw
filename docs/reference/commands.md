@@ -10,7 +10,7 @@ This reference is derived from the current CLI surface (`rantaiclaw --help`).
   that exists and is not here fails the build.
 - **Flags, subcommands and behaviour are checked by hand.** Nothing enforces those, so they
   carry a date:
-  - **September 7, 2026** — `autonomy`, `auth`, `chat`, `insights`, `permissions`,
+  - **September 7, 2026** — `autonomy`, `chat`, `insights`, `permissions`,
     `personality`, `profile`, `rollback`, `session`, `uninstall`, `update`, and the
     `doctor` / `doctor models` split. Written from the `--help` output of a binary built at
     that commit.
@@ -48,7 +48,7 @@ This reference is derived from the current CLI surface (`rantaiclaw --help`).
 | `personality` | Show, list, or set the active persona preset, name and timezone |
 | `profile` | Create, clone, switch, and delete profiles |
 | `session` | Browse, search, and rename past sessions |
-| `insights` | Cumulative session/message statistics (CLI parity for the TUI `/insights`) |
+| `insights` | Cumulative session/message statistics over all sessions. Takes no flags. The TUI `/insights [--days N]` counts only sessions started inside the last N days. |
 | `rollback` | Restore config and binary from a pre-update snapshot |
 | `uninstall` | Remove profile data, optionally the binary |
 
@@ -68,7 +68,7 @@ The preset's *effect* is encoded in `config.toml` as a `level` + `always_ask` pa
 | Preset | `[autonomy].level` | `[autonomy].always_ask` | `[autonomy].auto_approve` | Behaviour |
 |---|---|---|---|---|
 | `manual` | `supervised` | `["*"]` (every tool) | empty | Every shell call prompts. Read-only file/memory tools not gated. |
-| `smart` | `supervised` | the operator's entries, minus `"*"` and the built-in tool names (`shell`, `file_read`, `file_write`, `web_search_tool`, `memory_store`, `memory_recall`, `browser`) | the default list (`file_read`, `memory_recall`) when empty, otherwise unchanged | Read-only and safe shell builtins pre-allowed (`ls`, `cd`, `echo`, `git status`, `which`, etc.). Writes prompt with an inline `[Y/F2/N/Esc]` widget. |
+| `smart` | `supervised` | the operator's entries, minus `"*"` and the built-in tool names (`shell`, `file_read`, `file_write`, `web_search_tool`, `memory_store`, `memory_recall`, `browser`) | the default list (`file_read`, `memory_recall`) when empty, otherwise unchanged | Read-only and safe shell builtins pre-allowed (`ls`, `cd`, `echo`, `git status`, `which`, etc.). Writes prompt with an inline widget answered by `y`, `F2`, `n` or `Esc`, only while the pane is on screen, and the first three also need an empty composer. |
 | `strict` | `readonly` | unchanged, minus `"*"` | unchanged | `shell` tool removed from the model's registry entirely, and every acting tool is refused by the autonomy gate. Agent describes commands the user can run, doesn't execute. CC plan-mode analog. |
 | `off` / `full` | `full` | unchanged, minus `"*"` | unchanged | No gating. Forbidden paths still enforced. CI / trusted-env only. |
 
@@ -118,7 +118,7 @@ An authed curated server gets its credential through `rantaiclaw setup mcp` (or 
 
 The flow binds its redirect to the login that started it: the authorization URL carries a one-time `state` and an S256 PKCE code challenge, only a callback whose `state` matches is accepted, and the token exchange sends the verifier that challenge was derived from. The listener binds `127.0.0.1:11500` on loopback only, and a request that does not match the active login is answered and ignored rather than treated as the callback.
 
-A server is registered, and reported as authed, only after its credential was actually obtained. A session that cannot show a URL and wait for the browser — a headless run, or the OAuth client id and secret missing from the environment — leaves the server unregistered, and the setup summary names `rantaiclaw setup mcp` as the step that finishes the login. There is no refresh flow yet: the stored access token is used until it expires — roughly an hour for Google — after which re-running `rantaiclaw setup mcp` logs in again.
+A server is registered, and reported as authed, only after its credential was actually obtained and the server answered a startup check (it is started once and sent an `initialize` request, as in the terminal flow). A server that does not start is not registered; the setup summary lists it as not set up, with the reason. A session that cannot show a URL and wait for the browser — a headless run, or the OAuth client id and secret missing from the environment — leaves the server unregistered, and the setup summary names `rantaiclaw setup mcp` as the step that finishes the login. There is no refresh flow yet: the stored access token is used until it expires — roughly an hour for Google — after which re-running `rantaiclaw setup mcp` logs in again.
 
 `setup` writes the config it loaded, to the same file the agent reads: `RANTAICLAW_CONFIG_DIR` if set, otherwise the active profile's `config.toml`.
 
@@ -144,13 +144,15 @@ A server is registered, and reported as authed, only after its credential was ac
 ### `agent`
 
 - `rantaiclaw agent`
-- `rantaiclaw agent -m "Hello"`
+- `rantaiclaw agent -m "Hello"` — records the turn in `sessions.db` with a title from the message and an end timestamp, whether the turn succeeded or failed. A failed turn still exits non-zero with its error
 - `rantaiclaw agent --provider <ID> --model <MODEL> --temperature <0.0-2.0>`
 
 ### `gateway` / `daemon`
 
 - `rantaiclaw gateway [--host <HOST>] [--port <PORT>]`
 - `rantaiclaw daemon [--host <HOST>] [--port <PORT>]`
+
+A `--host` other than loopback (for example `0.0.0.0`) is refused unless `gateway.allow_public_bind = true` is set in `config.toml`. Keep `gateway.require_pairing = true` (the default) so only paired clients are served.
 
 ### `service`
 
@@ -207,7 +209,7 @@ The same `--allow-unverified` flag exists on `rantaiclaw update` and `rantaiclaw
 - `rantaiclaw cron add-every <every_ms> [--agent] [--model <name>] <command|prompt>`
 - `rantaiclaw cron once <delay> [--agent] [--model <name>] <command|prompt>`
 - `rantaiclaw cron update <id> [--expression <expr>] [--tz <IANA_TZ>] [--command <command>] [--name <name>]`
-- `rantaiclaw cron run <id>` — force-run now and record the run (does not reschedule)
+- `rantaiclaw cron run <id>` — force-run now and record the run (does not reschedule). Prints the run report, and exits non-zero when the job failed or the security policy refused it
 - `rantaiclaw cron runs <id> [--limit <n>]` — print recent run history
 - `rantaiclaw cron remove <id>`
 - `rantaiclaw cron pause <id>`
@@ -217,7 +219,7 @@ Notes:
 
 - `--agent` creates an AGENT job — the positional is the prompt, not a shell command. `--model` overrides the model for an agent job (ignored for shell jobs). Example: `rantaiclaw cron add --agent '0 9 * * *' 'Summarize overnight emails' --model claude-opus-4-8`.
 - `cron run` reuses the same manual-run path as the `cron_run` tool and the web `POST /api/v1/cron/{id}/run`: it records to run history but does not shift the schedule or consume a one-shot.
-- **The id `cron list` prints is the id every command takes.** `cron list` prints the first 8 characters of a job id, and that text can be handed back to every command that takes a job id: `cron run`, `cron pause`, `cron resume`, `cron update`, `cron remove`, `cron runs`, the `/cron` TUI commands, the `/api/v1/cron/{id}` HTTP endpoints and the `cron_*` agent tools. A full id always wins, even when it is also the prefix of another job's id. Otherwise the text is a prefix, and it must be at least 8 characters — a shorter one is refused with `Cron job id '<id>' is too short: a prefix must be at least 8 characters`, because a mistyped delete is worse than a refusal. A prefix that names exactly one job resolves to it; a prefix that names several is refused with `Ambiguous cron job id '<id>': matches N jobs — '<full id>' (<name>), '<full id>' (<name>)`, so the candidates can be picked from the message. A prefix that names nothing is refused with `Cron job '<id>' not found` (`cron runs` and `GET /api/v1/cron/{id}/runs` report an empty history instead, as they always did). The comparison is literal, not a `LIKE` pattern, so `%` and `_` in a typed id match nothing rather than everything.
+- **The id `cron list` prints is the id every command takes.** `cron list` prints the first 8 characters of a job id, and that text can be handed back to every command that takes a job id: `cron run`, `cron pause`, `cron resume`, `cron update`, `cron remove`, `cron runs`, the `/cron` TUI commands, the `/api/v1/cron/{id}` HTTP endpoints and the `cron_*` agent tools. A full id always wins, even when it is also the prefix of another job's id. Otherwise the text is a prefix, and it must be at least 8 characters — a shorter one is refused with `Cron job id '<id>' is too short: a prefix must be at least 8 characters`, because a mistyped delete is worse than a refusal. A prefix that names exactly one job resolves to it; a prefix that names several is refused with `Ambiguous cron job id '<id>': matches N jobs — '<full id>' (<name>), '<full id>' (<name>)`, so the candidates can be picked from the message. A prefix that names nothing is refused with `Cron job '<id>' not found`; the CLI's `cron runs` now exits non-zero with that message too, while `GET /api/v1/cron/{id}/runs` keeps reporting an empty history, as it always did. The comparison is literal, not a `LIKE` pattern, so `%` and `_` in a typed id match nothing rather than everything.
 - The TUI shows the id in every listing: `/cron list` rows and the cron picker rows carry the 8-character id next to the job name. Before, a named job was listed without any id.
 - **Every door that writes a cron job honours `cron.enabled = true`.** With the switch off, the CLI (`cron add/add-at/add-every/once/update/remove/pause/resume/run`), the `cron_*` agent tools, the mutating HTTP endpoints (`POST /api/v1/cron`, `PUT /api/v1/cron/{id}`, `DELETE /api/v1/cron/{id}`, `POST /api/v1/cron/{id}/run`), the TUI `/cron` commands (`/cron add`, `/cron edit`, `/cron remove`, `/cron pause`, `/cron resume`) and the cron detail panel's action keys (`r` run, `p` pause/resume, `d` delete) all refuse with the same message: `cron is disabled by config (cron.enabled=false)`. The store refuses the write as well, so a door that forgets to check cannot reach it. Reads stay open: `cron list`, `cron runs`, `GET /api/v1/cron` and `GET /api/v1/cron/{id}/runs` still work — the two read-only agent tools (`cron_list`, `cron_runs`) are the exception and refuse reads too, as they always did.
 - The scheduler's own bookkeeping is exempt from the gate: recording a run, re-anchoring a stale schedule, and deleting or disabling a one-shot that already fired still land, so a runtime flip of `cron.enabled` cannot make a fired one-shot fire again.
@@ -306,7 +308,7 @@ A model missing from the list still works. Type its ID with `/model <id>` or set
 - `rantaiclaw channel remove <name>`
 - `rantaiclaw channel pair [--channel <surface>]`
 
-`pair` mints a one-time pairing code that a user claims in chat with `/claim <code>`. It refuses with a non-zero exit when the surface is one no channel or gateway listener consumes (the message lists the valid surfaces), or when the surface is a catalog channel this config does not configure (the message points at `rantaiclaw onboard --channels-only`).
+`pair` mints a one-time pairing code that a user claims in chat with `/claim <code>`; a Slack user sends `claim <code>` instead, because that client never delivers a message starting with `/` (`bind <code>` pairs as a chat user there). It refuses with a non-zero exit when the surface is one no channel or gateway listener consumes (the message lists the valid surfaces), or when the surface is a catalog channel this config does not configure (the message points at `rantaiclaw onboard --channels-only`). `channel add <type>` prints setup guidance and exits 0 for a catalog type; for a type that is not in the catalog it exits non-zero and names the unknown type. `channel remove <name>` follows the same rule for a name that is not in the catalog.
 
 Runtime in-chat commands (Telegram/Discord while channel server is running):
 
@@ -373,6 +375,10 @@ Skill manifests (`SKILL.md`) support YAML frontmatter, `requires` gating, enviro
 
 In the TUI, `/skills` opens the local skills picker. Press `Ctrl+I` (or Tab in terminals that send Ctrl+I as Tab) on a gated skill row to run its install-deps recipe without leaving the picker.
 
+A running TUI watches the skills directories. When a skill is added, removed or edited on disk, including a change to the body of its `SKILL.md`, the TUI rebuilds the agent, and restarts the channel bots it runs, so the next turn uses the new skills. A change that leaves every skill as it was rebuilds nothing. Only the TUI watches: a daemon that runs without a TUI keeps the skills it loaded when it started until it restarts.
+
+On start the TUI seeds the five starter-pack skills only when the profile's `skills/` directory holds no skill at all. A profile that has any skill is not seeded. That includes the always-on `owner-permissions` skill, which `setup skills` installs and `setup channels` installs too once a channel is configured. A profile that ran channel setup first therefore already holds a skill, and the TUI does not seed the starter pack on its first start. A pack skipped or trimmed in `setup skills` stays that way. `setup skills` asks about the starter pack only when some of its skills are missing, and names the missing ones. When all five are installed it reports that and asks nothing. `setup` without a terminal (stdin is not a terminal) installs the pack without asking.
+
 #### Writing a skill by hand
 
 ```
@@ -388,11 +394,18 @@ TUI never sees the pasted bytes.
 
 `/skill edit` accepts either the display name or the directory name, and
 **only opens skills you wrote yourself**. A ClawHub, bundled, git, or
-local-path skill is refused, naming what manages it: editing one loses the
-work silently, since a bundled skill is re-seeded by the next `setup` run and
-a vendor-managed one by its installer. Which skills those are is recorded in
-a `.origin.json` marker written at install time; skills that predate the
-marker are classified from their directory's shape.
+local-path skill is refused, naming what manages it. A hand edit to a bundled
+`SKILL.md` survives `setup`. `setup` never replaces an existing skill directory,
+and it recreates a bundled skill from the pack only when that directory is
+missing. Two refreshes rewrite an installed bundled `SKILL.md` in place: the
+stale tool-name lines left by an old rename, and the old guest passage of
+`owner-permissions`. Each rewrites only the lines it names, only while they
+still match the shipped text, and keeps the file as it was in `SKILL.md.bak`.
+A `SKILL.md.bak` that already exists stops the refresh, so the stale lines stay
+until that backup is removed.
+A vendor-managed one is reinstalled by its installer. Which skills those are
+is recorded in a `.origin.json` marker written at install time; skills that
+predate the marker are classified from their directory's shape.
 
 Whatever you save is validated before it replaces anything: frontmatter must
 parse and carry a non-empty `name:`, and for an edit that name must be
@@ -502,6 +515,8 @@ Extract, chunk, embed, and store a file.
 
 An unknown `--group` name exits `1` with a TOON `error[not_found]` block naming the group, before the file is read or embedded, and nothing is stored. `--group` takes names here; the HTTP ingest takes group ids.
 
+A corrupt file exits `1` with `error[unprocessable_document]`, and a down extractor exits `1` with `error[extractor_unavailable]`. An embedding or chat endpoint that refused the key (HTTP 401 or 403) exits `1` with `error[provider_auth_failed]` and the same fixed sentence the HTTP ingest answers. Any other upstream error status exits `1` with `error[embedding_upstream]`/`error[chat_upstream]` naming the service and the status, the codes the HTTP ingest answers. No upstream error prints the upstream body; see [kb.md](kb.md).
+
 Supported file types depend on feature flags — see [kb.md](kb.md#ingest-a-document).
 
 #### `kb list`
@@ -546,9 +561,11 @@ Re-embed chunks using the currently-configured embedding model.
 | Flag | Description | Default |
 |---|---|---|
 | `--include-current` | Re-embed even chunks already on the current model | `false` |
-| `--dry-run` | Report what would happen without writing | `false` |
+| `--dry-run` | Count the chunks a real run would re-embed. Makes no embedding call and writes nothing | `false` |
 | `--batch-size <n>` | Batch size for re-embed work | `100` |
 | `--json` | Emit JSON instead of TOON | `false` |
+
+The result carries `dry_run`, `re_embedded` (chunks written) and `would_re_embed` (chunks a real run would re-embed). A dry run reports its count in `would_re_embed` and leaves `re_embedded` at `0`.
 
 #### `kb status`
 
@@ -560,7 +577,7 @@ Show whether the Knowledge Base is active, whether a key resolves (and from wher
 
 #### `kb enable` / `kb disable`
 
-Toggle `[knowledge].enabled` and persist it. `enable` refuses when no embedding key resolves anywhere (config or env) — it will not persist a config the gateway then rejects. `disable` keeps the credentials, so re-activation is one command. While disabled, the data subcommands (`search`, `ingest`, `list`, …) answer a `kb_disabled` TOON error with exit 1.
+Toggle `[knowledge].enabled` and persist it. `enable` refuses (exit `1`, nothing written) when no embedding key resolves anywhere (config or env), when the embedding endpoint cannot be reached or rejects the key, or when it returns vectors of a size other than `KB_EMBEDDING_DIM`. The size check embeds one short string, so `enable` makes one embedding call. Both commands read `config.toml` again after the save and report the value it holds, so `enable` prints "activated" only when the file says `enabled = true`. A key supplied only through `KB_EMBEDDING_API_KEY` does not change that: the value is written to the file. `disable` keeps the credentials, so re-activation is one command. While `KB_EMBEDDING_API_KEY` stays set in the environment, it turns the knowledge base back on at every load, and `disable` says so. While disabled, the data subcommands (`search`, `ingest`, `list`, …) answer a `kb_disabled` TOON error with exit 1.
 
 In the TUI, `/kb` shows the same status and `/kb enable` / `/kb disable` toggle it.
 
@@ -597,6 +614,7 @@ that did not run is not a pass.
 | `config.provider_key` | `config` | Does a provider credential resolve, and from where? |
 | `config.api_url` | `config` | Is the provider `api_url` override a usable URL? |
 | `config.paths` | `config` | Do the configured workspace and data directories exist and are they writable? |
+| `config.legacy_logins` | `config` | Did the startup sweep leave credential files from the removed subscription logins on disk? Warns with their paths, never their contents. |
 | `policy.allowlist` | `config` | Is the shell command allowlist coherent (missing, empty, or healthy)? |
 | `policy.approval_owners` | `config` | Are approval owners configured? |
 | `channels.dm_detection` | `config` | Can the DM-detection policy be read for the configured channels? |
@@ -661,6 +679,8 @@ surfaces cannot disagree.
 |---|---|---|
 | `--provider <PROVIDER>` | Probe one provider instead of all known ones | all |
 | `--use-cache` | Prefer cached catalogs; skip the forced live refresh | `false` |
+
+With `--provider`, the command exits non-zero when that provider's live catalog was not fetched, and the error names the provider (`Model probe failed for provider '<name>': ...`). The per-provider result above the error holds the observed reason.
 
 ### `update`
 

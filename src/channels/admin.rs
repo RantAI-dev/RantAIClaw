@@ -219,7 +219,11 @@ pub(crate) fn pair_channel(
         None => "multi-use".to_string(),
     };
     println!("🔐 Pairing code for {channel}: {code}   (valid {ttl_minutes} min, {uses})");
-    println!("   DM the bot:  /bind {code}  (chat)  |  /claim {code}  (owner)");
+    // Slack cannot deliver a message starting with `/`, so its hint names the
+    // slash-free form the channel actually accepts. Every other channel keeps
+    // the slash form byte-for-byte.
+    let slash = crate::channels::pairing::pairing_command_hint("/", Some(channel));
+    println!("   DM the bot:  {slash}bind {code}  (chat)  |  {slash}claim {code}  (owner)");
     println!(
         "   No daemon restart needed — a running channel picks this up on the next pairing message."
     );
@@ -237,7 +241,7 @@ pub(crate) fn pair_channel(
 /// `tokio::task::spawn_blocking`. CLI/TUI/headless callers live in their own
 /// process and can wait for the outcome; the in-daemon gateway uses
 /// `reload_managed_daemon_non_blocking` instead.
-pub(crate) fn announce_daemon_reload() {
+pub fn announce_daemon_reload() {
     match maybe_restart_managed_daemon_service(true) {
         Ok(true) => {
             println!("🔄 Detected running managed daemon service; reloaded automatically.");
@@ -268,7 +272,7 @@ pub(crate) fn announce_daemon_reload() {
 /// For callers running **inside** the daemon (the gateway), the blocking call
 /// would deadlock against the daemon's own SIGTERM and get SIGKILLed; use
 /// [`reload_managed_daemon_non_blocking`] instead.
-pub(crate) fn reload_managed_daemon() -> Result<bool> {
+pub fn reload_managed_daemon() -> Result<bool> {
     maybe_restart_managed_daemon_service(true)
 }
 
@@ -505,6 +509,7 @@ mod approval_owners_warning_tests {
     /// logged at WARN or above, so parallel tests cannot see each other's
     /// events.
     fn warnings_from(run: impl FnOnce()) -> String {
+        let _capture = crate::test_capture::CAPTURE_LOCK.blocking_lock();
         #[derive(Clone, Default)]
         struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -603,7 +608,7 @@ mod approval_owners_warning_tests {
 /// Canonical channel roster: `(display label, configured?, support,
 /// verification)` for every channel type in a stable order, derived from
 /// [`CHANNEL_CATALOG`] rather than maintained beside it.
-pub(crate) fn channel_roster(
+pub fn channel_roster(
     config: &Config,
 ) -> Vec<(
     &'static str,
@@ -633,6 +638,15 @@ pub(crate) fn channel_add_guidance(channel_type: &str) -> String {
     format!("Channel type '{channel_type}' — use `rantaiclaw onboard` to configure channels")
 }
 
+/// Refuses a channel name or type that is not in [`CHANNEL_CATALOG`]. Such a
+/// value is a usage error, not guidance.
+fn ensure_catalog_channel(channel: &str) -> Result<()> {
+    if CHANNEL_CATALOG.iter().any(|(key, _, _, _)| *key == channel) {
+        return Ok(());
+    }
+    anyhow::bail!("Unknown channel '{channel}': not in the channel catalog")
+}
+
 /// Guidance for `channel remove`. See [`channel_add_guidance`].
 ///
 /// Names the config actually in use — the loaded config's path, else the
@@ -656,7 +670,7 @@ pub(crate) fn channel_remove_guidance(name: &str, config: &Config) -> String {
     }
 }
 
-pub(crate) async fn handle_command(command: crate::ChannelCommands, config: &Config) -> Result<()> {
+pub async fn handle_command(command: crate::ChannelCommands, config: &Config) -> Result<()> {
     match command {
         // Dispatched in `main.rs`, which owns the async runtime these need, so
         // they never reach this match. They used to `bail!` with that routing
@@ -703,14 +717,16 @@ pub(crate) async fn handle_command(command: crate::ChannelCommands, config: &Con
             );
             Ok(())
         }
-        // Guidance, not failure. These bailed, so a script wrapping
-        // `rantaiclaw channel add` saw a non-zero exit for what is an
-        // informational outcome.
+        // Guidance, not failure, for a type in the catalog. These bailed, so a
+        // script wrapping `rantaiclaw channel add` saw a non-zero exit for what
+        // is an informational outcome. An unknown type is a usage error.
         crate::ChannelCommands::Add { channel_type } => {
+            ensure_catalog_channel(&channel_type)?;
             println!("{}", channel_add_guidance(&channel_type));
             Ok(())
         }
         crate::ChannelCommands::Remove { name } => {
+            ensure_catalog_channel(&name)?;
             println!("{}", channel_remove_guidance(&name, config));
             Ok(())
         }
@@ -786,6 +802,10 @@ async fn whatsapp_web_doctor_state(config: &Config) -> (ChannelHealthState, Stri
         Ok(Ok(ProbeWebResult::SessionMissing)) => (
             ChannelHealthState::Unhealthy,
             "no session file yet; run `rantaiclaw setup whatsapp-web` to link".to_string(),
+        ),
+        Ok(Ok(ProbeWebResult::SessionNotLinked)) => (
+            ChannelHealthState::Unhealthy,
+            "session has no linked device; run `rantaiclaw setup whatsapp-web` to link".to_string(),
         ),
         Ok(Ok(ProbeWebResult::SessionPathBad(e))) => (
             ChannelHealthState::Unhealthy,
@@ -986,10 +1006,10 @@ mod doctor_channels_tests {
     }
 
     #[tokio::test]
-    async fn a_readable_session_file_reads_healthy_and_says_so() {
+    async fn a_linked_session_file_reads_healthy_and_says_so() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("session.db");
-        std::fs::write(&path, b"not empty").expect("write a fixture session file");
+        crate::doctor::checks::channels::wa_session_fixture::create(&path, true);
 
         let (state, detail) =
             whatsapp_web_doctor_state(&config_with_session(path.to_str().expect("utf8 path")))
@@ -997,6 +1017,25 @@ mod doctor_channels_tests {
 
         assert_eq!(state, ChannelHealthState::Healthy);
         assert_eq!(detail, "session present");
+    }
+
+    #[tokio::test]
+    async fn a_session_file_without_a_linked_device_is_unhealthy_and_says_to_link() {
+        // The fixture is the real pre-pairing state: a device row with keys but
+        // no account identity, not an empty store.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("session.db");
+        crate::doctor::checks::channels::wa_session_fixture::create(&path, false);
+
+        let (state, detail) =
+            whatsapp_web_doctor_state(&config_with_session(path.to_str().expect("utf8 path")))
+                .await;
+
+        assert_eq!(state, ChannelHealthState::Unhealthy, "{detail}");
+        assert!(
+            detail.contains("no linked device") && detail.contains("setup whatsapp-web"),
+            "must name the missing link and the same setup hint as a missing file: {detail}"
+        );
     }
 
     #[tokio::test]
@@ -1029,7 +1068,7 @@ mod doctor_channels_tests {
     async fn the_doctor_dispatch_reads_a_present_session_healthy_though_health_check_would_not() {
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("session.db");
-        std::fs::write(&path, b"not empty").expect("write a fixture session file");
+        crate::doctor::checks::channels::wa_session_fixture::create(&path, true);
         let config = config_with_session(path.to_str().expect("utf8 path"));
 
         let (key, _name, channel) = factory::build_configured_channels(&config)

@@ -71,13 +71,33 @@ fn is_full_chat_endpoint(base_url: &str) -> bool {
 /// `/models`. A bare origin gets `<origin>/models`, as chat gets
 /// `<origin>/chat/completions`.
 pub(crate) fn models_url_for_base(base_url: &str) -> String {
-    let base = base_url.trim_end_matches('/');
-    let root = if is_full_chat_endpoint(base) {
-        base.strip_suffix("/chat/completions").unwrap_or(base)
-    } else {
-        base
-    };
-    format!("{root}/models")
+    url_from_base(base_url, |path| {
+        // A full chat endpoint's /models sits beside the chat path, not under it.
+        let path = path.strip_suffix("/chat/completions").unwrap_or(path);
+        format!("{path}/models")
+    })
+}
+
+/// Build a URL from `base_url` by mapping its PATH with `path_for`, which
+/// receives the base's path with trailing slashes trimmed. The query and the
+/// userinfo a `custom:` base carries stay where they belong — a query is not
+/// part of the path, so `custom:http://host/v1?key=abc` requests
+/// `/v1/chat/completions?key=abc`, not `/v1?key=abc/chat/completions` — and
+/// a trailing slash is not doubled. A base the URL parser rejects falls back
+/// to mapping the whole trimmed base string, the behavior before the query
+/// was kept.
+fn url_from_base<F>(base_url: &str, path_for: F) -> String
+where
+    F: FnOnce(&str) -> String,
+{
+    match reqwest::Url::parse(base_url) {
+        Ok(mut url) => {
+            let path = url.path().trim_end_matches('/').to_string();
+            url.set_path(&path_for(&path));
+            url.to_string()
+        }
+        Err(_) => path_for(base_url.trim_end_matches('/')),
+    }
 }
 
 impl OpenAiCompatibleProvider {
@@ -169,10 +189,13 @@ impl OpenAiCompatibleProvider {
             return renewing.current().await;
         }
         self.credential.clone().ok_or_else(|| {
-            anyhow::anyhow!(
-                "{} API key not set. Run `rantaiclaw onboard` or set the appropriate env var.",
-                self.name
-            )
+            // The display name is all this provider knows about itself: it
+            // holds no env-var knowledge, so no var name is guessed here.
+            // The name stands as both the provider and the setting read, and
+            // the sentence points at storing a key in config.
+            anyhow::Error::new(super::provider_key_missing::ProviderKeyMissing::new(
+                &self.name, &self.name,
+            ))
         })
     }
 
@@ -237,7 +260,7 @@ impl OpenAiCompatibleProvider {
         if is_full_chat_endpoint(&self.base_url) {
             self.base_url.clone()
         } else {
-            format!("{}/chat/completions", self.base_url)
+            url_from_base(&self.base_url, |path| format!("{path}/chat/completions"))
         }
     }
 
@@ -264,20 +287,20 @@ impl OpenAiCompatibleProvider {
             return self.base_url.clone();
         }
 
-        let normalized_base = self.base_url.trim_end_matches('/');
+        url_from_base(&self.base_url, |path| {
+            // If chat endpoint is explicitly configured, derive sibling responses endpoint.
+            if let Some(prefix) = path.strip_suffix("/chat/completions") {
+                return format!("{prefix}/responses");
+            }
 
-        // If chat endpoint is explicitly configured, derive sibling responses endpoint.
-        if let Some(prefix) = normalized_base.strip_suffix("/chat/completions") {
-            return format!("{prefix}/responses");
-        }
-
-        // If an explicit API path already exists (e.g. /v1, /openai, /api/coding/v3),
-        // append responses directly to avoid duplicate /v1 segments.
-        if self.has_explicit_api_path() {
-            format!("{normalized_base}/responses")
-        } else {
-            format!("{normalized_base}/v1/responses")
-        }
+            // If an explicit API path already exists (e.g. /v1, /openai, /api/coding/v3),
+            // append responses directly to avoid duplicate /v1 segments.
+            if self.has_explicit_api_path() {
+                format!("{path}/responses")
+            } else {
+                format!("{path}/v1/responses")
+            }
+        })
     }
 
     fn tool_specs_to_openai_format(tools: &[crate::tools::ToolSpec]) -> Vec<serde_json::Value> {
@@ -913,7 +936,7 @@ fn sse_bytes_to_chunks(
         match response.error_for_status_ref() {
             Ok(_) => {}
             Err(e) => {
-                let _ = tx.send(Err(StreamError::Http(e))).await;
+                let _ = tx.send(Err(StreamError::Http(e.without_url()))).await;
                 return;
             }
         }
@@ -963,7 +986,7 @@ fn sse_bytes_to_chunks(
                     }
                 }
                 Err(e) => {
-                    let _ = tx.send(Err(StreamError::Http(e))).await;
+                    let _ = tx.send(Err(StreamError::Http(e.without_url()))).await;
                     break;
                 }
             }
@@ -1153,7 +1176,8 @@ impl OpenAiCompatibleProvider {
         let response = self
             .apply_auth_header(self.http_client().post(&url).json(&request), credential)
             .send()
-            .await?;
+            .await
+            .map_err(|e| e.without_url())?;
 
         if !response.status().is_success() {
             let error = response.text().await?;
@@ -1480,6 +1504,7 @@ impl Provider for OpenAiCompatibleProvider {
             .apply_auth_header(self.http_client().post(&url).json(&request), credential)
             .send()
             .await
+            .map_err(|e| e.without_url())
         {
             Ok(response) => response,
             Err(chat_error) => {
@@ -1581,6 +1606,7 @@ impl Provider for OpenAiCompatibleProvider {
             .apply_auth_header(self.http_client().post(&url).json(&request), credential)
             .send()
             .await
+            .map_err(|e| e.without_url())
         {
             Ok(response) => response,
             Err(chat_error) => {
@@ -1690,6 +1716,7 @@ impl Provider for OpenAiCompatibleProvider {
             .apply_auth_header(self.http_client().post(&url).json(&request), credential)
             .send()
             .await
+            .map_err(|e| e.without_url())
         {
             Ok(response) => response,
             Err(error) => {
@@ -1776,6 +1803,7 @@ impl Provider for OpenAiCompatibleProvider {
             )
             .send()
             .await
+            .map_err(|e| e.without_url())
         {
             Ok(response) => response,
             Err(chat_error) => {
@@ -1915,7 +1943,8 @@ impl Provider for OpenAiCompatibleProvider {
         let mut response = send(Some(IncludeUsage {
             include_usage: true,
         }))
-        .await?;
+        .await
+        .map_err(|e| e.without_url())?;
         // An endpoint that rejects `stream_options` must still stream: retry
         // once without the field. The turn then reports no usage.
         if response.status() == reqwest::StatusCode::BAD_REQUEST {
@@ -1925,7 +1954,7 @@ impl Provider for OpenAiCompatibleProvider {
                     "{} rejected stream_options; retrying the stream without usage reporting",
                     self.name
                 );
-                response = send(None).await?;
+                response = send(None).await.map_err(|e| e.without_url())?;
             } else {
                 anyhow::bail!(
                     "{} API error ({}): {}",
@@ -1973,7 +2002,7 @@ impl Provider for OpenAiCompatibleProvider {
         // Usage arrives on the final chunk, when the endpoint sent one.
         let mut usage: Option<ProviderUsage> = None;
         while let Some(item) = bytes_stream.next().await {
-            let bytes = item?;
+            let bytes = item.map_err(|e| e.without_url())?;
             push_decoded(&mut pending, &bytes, &mut buffer);
             while let Some(pos) = buffer.find('\n') {
                 let line: String = buffer.drain(..=pos).collect();
@@ -2158,7 +2187,7 @@ impl Provider for OpenAiCompatibleProvider {
             req_builder = req_builder.header("Accept", "text/event-stream");
 
             // Send request
-            let response = match req_builder.send().await {
+            let response = match req_builder.send().await.map_err(|e| e.without_url()) {
                 Ok(r) => r,
                 Err(e) => {
                     let _ = tx.send(Err(StreamError::Http(e))).await;
@@ -2205,7 +2234,8 @@ impl Provider for OpenAiCompatibleProvider {
             let _ = self
                 .apply_auth_header(self.http_client().get(&url), &credential)
                 .send()
-                .await?;
+                .await
+                .map_err(|e| e.without_url())?;
         }
         Ok(())
     }
@@ -2253,7 +2283,84 @@ mod tests {
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("Venice API key not set"));
+            .contains("Venice: API key not set"));
+    }
+
+    /// A loopback port nothing listens on, so a request to it fails at connect.
+    fn closed_loopback_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind a loopback port")
+            .local_addr()
+            .expect("local address")
+            .port()
+    }
+
+    /// The error text must hold neither the userinfo nor the query of the
+    /// endpoint, as sent and after the sanitizer the chat paths apply before
+    /// logging.
+    fn assert_no_endpoint_userinfo_or_query(text: &str) {
+        let sanitized = crate::providers::sanitize_api_error(text);
+        for surface in [text, sanitized.as_str()] {
+            assert!(
+                !surface.contains("secret") && !surface.contains("key=abc"),
+                "the error text carries the endpoint userinfo or query: {surface}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_transport_error_omits_endpoint_userinfo_and_query() {
+        let url = format!(
+            "http://user:secret@127.0.0.1:{}/v1?key=abc",
+            closed_loopback_port()
+        );
+        let p = OpenAiCompatibleProvider::new_no_responses_fallback(
+            "custom",
+            &url,
+            Some("test-token"),
+            AuthStyle::Bearer,
+        );
+        let err = p
+            .chat_with_system(None, "hello", "model", 0.7)
+            .await
+            .expect_err("nothing listens on the port");
+        assert_no_endpoint_userinfo_or_query(&err.to_string());
+    }
+
+    #[tokio::test]
+    async fn responses_fallback_transport_error_omits_endpoint_userinfo_and_query() {
+        let url = format!(
+            "http://user:secret@127.0.0.1:{}/v1?key=abc",
+            closed_loopback_port()
+        );
+        let p =
+            OpenAiCompatibleProvider::new("custom", &url, Some("test-token"), AuthStyle::Bearer);
+        let err = p
+            .chat_with_system(None, "hello", "model", 0.7)
+            .await
+            .expect_err("nothing listens on the port");
+        assert_no_endpoint_userinfo_or_query(&err.to_string());
+    }
+
+    #[tokio::test]
+    async fn stream_transport_error_omits_endpoint_userinfo_and_query() {
+        let url = format!(
+            "http://user:secret@127.0.0.1:{}/v1?key=abc",
+            closed_loopback_port()
+        );
+        let p = OpenAiCompatibleProvider::new_no_responses_fallback(
+            "custom",
+            &url,
+            Some("test-token"),
+            AuthStyle::Bearer,
+        );
+        let mut stream =
+            p.stream_chat_with_system(None, "hello", "model", 0.7, StreamOptions::new(true));
+        let text = match stream.next().await {
+            Some(Err(error)) => error.to_string(),
+            _ => panic!("a refused connection must reach the stream as an error"),
+        };
+        assert_no_endpoint_userinfo_or_query(&text);
     }
 
     #[test]
@@ -2587,6 +2694,72 @@ mod tests {
         assert_eq!(
             models_url_for_base("https://api.example.com/v2/chat/completions-proxy"),
             "https://api.example.com/v2/chat/completions-proxy/models"
+        );
+    }
+
+    /// A query in the base (`custom:http://host/v1?key=abc`) belongs to the
+    /// request, not to the path: `/v1/models?key=abc`, never
+    /// `/v1?key=abc/models`.
+    #[test]
+    fn models_url_for_base_keeps_a_query_out_of_the_path() {
+        assert_eq!(
+            models_url_for_base("http://127.0.0.1:8080/v1?key=abc"),
+            "http://127.0.0.1:8080/v1/models?key=abc"
+        );
+    }
+
+    #[test]
+    fn models_url_for_base_keeps_the_query_when_replacing_a_full_chat_endpoint() {
+        assert_eq!(
+            models_url_for_base("https://ark.example.com/api/coding/v3/chat/completions?key=abc"),
+            "https://ark.example.com/api/coding/v3/models?key=abc"
+        );
+    }
+
+    /// Userinfo in the base stays in the URL: reqwest sends it as HTTP Basic,
+    /// unchanged by how the path is joined.
+    #[test]
+    fn models_url_for_base_keeps_userinfo_and_query() {
+        assert_eq!(
+            models_url_for_base("http://user:pw@127.0.0.1:8080/v1?key=abc"),
+            "http://user:pw@127.0.0.1:8080/v1/models?key=abc"
+        );
+    }
+
+    #[test]
+    fn chat_completions_url_keeps_a_query_out_of_the_path() {
+        let p = make_provider("custom", "http://127.0.0.1:8080/v1?key=abc", None);
+        assert_eq!(
+            p.chat_completions_url(),
+            "http://127.0.0.1:8080/v1/chat/completions?key=abc"
+        );
+    }
+
+    /// Every `responses_url` branch keeps the query out of the path: the
+    /// sibling of a full chat endpoint, an explicit API path, and a bare
+    /// origin (which gets `/v1/responses`).
+    #[test]
+    fn responses_url_keeps_a_query_out_of_the_path() {
+        let full_chat = make_provider(
+            "custom",
+            "https://api.example.com/v1/chat/completions?key=abc",
+            None,
+        );
+        assert_eq!(
+            full_chat.responses_url(),
+            "https://api.example.com/v1/responses?key=abc"
+        );
+
+        let explicit_path = make_provider("custom", "https://api.example.com/v1?key=abc", None);
+        assert_eq!(
+            explicit_path.responses_url(),
+            "https://api.example.com/v1/responses?key=abc"
+        );
+
+        let bare_origin = make_provider("custom", "http://127.0.0.1:8080?key=abc", None);
+        assert_eq!(
+            bare_origin.responses_url(),
+            "http://127.0.0.1:8080/v1/responses?key=abc"
         );
     }
 
@@ -3216,7 +3389,7 @@ mod tests {
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("TestProvider API key not set"));
+            .contains("TestProvider: API key not set"));
     }
 
     #[test]
@@ -3665,6 +3838,52 @@ mod tests {
         assert_eq!(usage.input_tokens, 10);
         assert_eq!(usage.output_tokens, 5);
         assert_eq!(usage.total_tokens, 15);
+    }
+
+    /// A `custom:` base whose URL carries a query (`?key=abc`) reaches the
+    /// right path: the query is not part of the path, so the request goes to
+    /// `/v1/chat/completions?key=abc`, and it carries the SAME Bearer
+    /// credential a base without a query sends — the URL key must not become
+    /// (or replace) the Authorization header.
+    #[tokio::test]
+    async fn chat_reaches_the_path_of_a_base_whose_url_carries_a_query() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .and(wiremock::matchers::query_param("key", "abc"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(chat_completion_body(
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": "ok",
+                    }),
+                )),
+            )
+            .mount(&server)
+            .await;
+
+        let base = format!("{}/v1?key=abc", server.uri());
+        let provider = OpenAiCompatibleProvider::new_no_responses_fallback(
+            "custom",
+            &base,
+            Some("test-key"),
+            AuthStyle::Bearer,
+        );
+
+        chat_once(&provider)
+            .await
+            .text
+            .expect("the mock matched path and query");
+
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 1, "exactly one matched request");
+        let auth = requests[0]
+            .headers
+            .get("authorization")
+            .expect("the Authorization header is sent")
+            .to_str()
+            .expect("header is ascii");
+        assert_eq!(auth, "Bearer test-key", "the credential is unchanged");
     }
 
     #[tokio::test]

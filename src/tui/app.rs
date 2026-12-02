@@ -510,16 +510,18 @@ pub struct TuiApp {
     /// still held at that moment was typed before the operator could see
     /// the prompt. Such a key is not an answer to it.
     approval_prompt_opened: bool,
-    /// Whether the event that is about to be handled was already queued
-    /// when the prompt opened.
+    /// How many keys were already queued when the prompt opened and have
+    /// not been spent yet.
     ///
-    /// The run loop reads exactly one event when a prompt opens and marks
-    /// it here, so the marker lands on the event that was actually queued
-    /// instead of on whatever key happens to come next — a mouse move or
-    /// a resize must not take the next key's answering power with it.
-    /// `handle_event` takes the marker for one event only, and a key that
-    /// carries it types into the composer instead of answering.
-    approval_input_prequeued: bool,
+    /// The run loop drains the whole queue when a prompt opens and marks
+    /// every key among the drained events here, so that none of them can
+    /// answer: each of them was typed before the operator could see the
+    /// prompt. The count is spent by the keys themselves, one marking per
+    /// key, so an event that is not a key never takes a queued key's
+    /// marking with it — a mouse move or a resize must not swallow the
+    /// answering power of a key, queued or deliberate. A key that carries
+    /// a marking types into the composer instead of answering.
+    approval_input_prequeued: usize,
     /// The reload this app is waiting on, and what its outcome may change.
     /// An outcome whose id is at or past the pending id adopts the model label
     /// and writes the unsaved config; an older outcome moves nothing.
@@ -702,7 +704,7 @@ impl TuiApp {
             actor_has_agent: true,
             pending_approval: None,
             approval_prompt_opened: false,
-            approval_input_prequeued: false,
+            approval_input_prequeued: 0,
             pending_reload: None,
             reload_seq: 0,
             model_picker_entries: None,
@@ -890,7 +892,7 @@ impl TuiApp {
         };
         // The prompt this marker belonged to is gone. A marker left over
         // must never reach the next prompt.
-        self.approval_input_prequeued = false;
+        self.approval_input_prequeued = 0;
         let basename = req.basename.clone();
         let scope = req.session_scope;
         let Some(security) = self.context.security.as_ref() else {
@@ -1069,6 +1071,13 @@ impl TuiApp {
         if self.pending_approval.is_none() || prequeued {
             return None;
         }
+        // The pane is the only place that names the answer keys. While a
+        // full-screen view covers it the operator cannot see the prompt, and
+        // the key belongs to that view: a `y` typed into a filter, or the Esc
+        // that closes a picker, must not answer it.
+        if !self.approval_pane_visible() {
+            return None;
+        }
         // Esc denies even with text in the composer — it dismisses rather
         // than types.
         if key.code == KeyCode::Esc && key.modifiers.is_empty() {
@@ -1108,17 +1117,29 @@ impl TuiApp {
         std::mem::take(&mut self.approval_prompt_opened)
     }
 
-    /// Mark the event that is about to be handled as pre-queued: it was
-    /// already in the terminal's queue when the approval prompt opened, so
-    /// it was typed before the operator could see the prompt and cannot be
-    /// an answer to it.
+    /// Mark one more key as pre-queued: it was already in the terminal's
+    /// queue when the approval prompt opened, so it was typed before the
+    /// operator could see the prompt and cannot be an answer to it.
     ///
-    /// The marker covers one event only. `handle_event` takes it for
-    /// whichever event arrives and hands it to the key path alone, so a
-    /// mouse move or a resize that happened to be queued cannot take the
-    /// answering power of a deliberate key with it.
+    /// The marking is a count, because the whole queue is drained when a
+    /// prompt opens and every key in it is marked. Each key spends one
+    /// marking, so an event that is not a key cannot take a queued key's
+    /// marking with it.
     pub fn mark_approval_input_prequeued(&mut self) {
-        self.approval_input_prequeued = true;
+        self.approval_input_prequeued = self.approval_input_prequeued.saturating_add(1);
+    }
+
+    /// Spend one pre-queued marking, if any is left.
+    ///
+    /// The marking belongs to a key that was in the terminal's queue when
+    /// the approval prompt opened, so it is spent by that key and by no
+    /// other event.
+    fn take_approval_input_prequeued(&mut self) -> bool {
+        if self.approval_input_prequeued == 0 {
+            return false;
+        }
+        self.approval_input_prequeued -= 1;
+        true
     }
 
     /// A slash command may have resolved the request the pane is showing
@@ -1144,7 +1165,7 @@ impl TuiApp {
         }
         // The prompt this marker belonged to is gone. A marker left over
         // must never reach the next prompt.
-        self.approval_input_prequeued = false;
+        self.approval_input_prequeued = 0;
         // The request on screen is answered. Show the next one that is
         // still waiting. The resolved request's snapshot entry survives
         // until its awaiting future unwinds, so the list is filtered by
@@ -1192,17 +1213,22 @@ impl TuiApp {
 
     /// Process a single terminal event, returning whether to continue or quit.
     ///
-    /// The pre-queued marker is taken here, at the top of the function, and
-    /// handed to the key path only. Every other event kind therefore drops
-    /// it: a mouse move or a resize that happened to be queued when the
-    /// prompt opened must not take the answering power of the *next* key
-    /// with it — that key may well be a deliberate answer typed seconds
-    /// later, and swallowing it would leave the operator with a prompt
-    /// they cannot dismiss.
+    /// The pre-queued marking is spent by the key it was made for, and by
+    /// no other event: it is taken in the key arm, before the kitty
+    /// release filter, so a release that was queued spends the marking it
+    /// was given. An event that is not a key never touches the count, so
+    /// a mouse move or a resize that happened to be queued when the
+    /// prompt opened cannot take a queued key's marking with it, and
+    /// cannot swallow the answering power of a key typed later either.
     pub async fn handle_event(&mut self, event: Event) -> Result<EventResult> {
-        let prequeued = std::mem::take(&mut self.approval_input_prequeued);
         match event {
             Event::Key(key) => {
+                // The marking belongs to a key that was in the terminal's
+                // queue when the approval prompt opened. It is taken here,
+                // before the release filter below, because a release is a
+                // key too: it types nothing, but it must still spend the
+                // marking it was given.
+                let prequeued = self.take_approval_input_prequeued();
                 // Windows + terminals that enable the kitty keyboard protocol
                 // emit BOTH Press and Release for every keystroke. Without
                 // this guard each char is pushed twice into the input buffer.
@@ -1306,7 +1332,7 @@ impl TuiApp {
     /// Dispatch a key event that may have been queued before the approval
     /// prompt was visible.
     ///
-    /// `prequeued` is true for the one event the run loop read from the
+    /// `prequeued` is true for a key that the run loop read from the
     /// terminal's queue at the moment the prompt opened: it was typed
     /// before the operator could see the prompt, so it types into the
     /// composer instead of answering.
@@ -1742,8 +1768,11 @@ impl TuiApp {
             }
             // Plain Enter — Hermes / Claude Code convention:
             //   * If the autocomplete dropdown is visible and the highlighted
-            //     command differs from what the user typed → complete first;
-            //     a second Enter then fires it. If it already matches, submit.
+            //     command differs from what the user typed → complete it. If
+            //     the dropdown holds exactly one row and that row is a
+            //     read-only command, the same press also runs it. Any other
+            //     completion waits for a second Enter on the fully typed
+            //     name. If the typed text already matches, submit.
             //   * Otherwise → submit. Period. Both prose and slash commands.
             //
             // Multi-line prompts work via Ctrl+J (handled above) or
@@ -1756,7 +1785,20 @@ impl TuiApp {
                         self.autocomplete.hide();
                         self.submit_input().await?;
                     } else {
+                        // One press runs a command only when the dropdown holds
+                        // exactly one row and that row is a read-only command.
+                        // `/u` matches `/undo` and `/usage`, and the dropdown
+                        // highlights `/undo`, which deletes the last exchange
+                        // for good, so `/u` only completes the name. Count the
+                        // rows before completing: completing hides the dropdown.
+                        let runs_now = self.autocomplete.suggestion_count() == 1
+                            && selected.as_deref().is_some_and(|name| {
+                                self.command_registry.is_read_only_command(name)
+                            });
                         self.complete_selected_command();
+                        if runs_now {
+                            self.submit_input().await?;
+                        }
                     }
                 } else {
                     self.submit_input().await?;
@@ -2507,17 +2549,13 @@ impl TuiApp {
                 match rx.try_recv() {
                     Ok(req) => {
                         // The FULL command goes here. The pane below
-                        // truncates its preview at 200 characters and
+                        // cuts its preview to the row width and
                         // justifies that by saying the whole thing was
                         // shown in scrollback — which was not true: this
                         // line printed only the basename, so a long
                         // command was approved without ever being shown
                         // in full anywhere.
-                        let line = format!(
-                            "🔒 awaiting decision on `{}` (press Y, F2, N or Esc)\n    {}",
-                            req.basename,
-                            req.full_command.replace('\n', "\n    ")
-                        );
+                        let line = approval_awaiting_line(&req);
                         let _ = self.context.append_system_message(&line);
                         self.scrollback_queue.push(("system".into(), line));
                         // Surface this request in the boxed prompt only when
@@ -2535,13 +2573,13 @@ impl TuiApp {
                             // A new prompt inherits no marker: a marker left
                             // over from an earlier prompt must never reach
                             // this one.
-                            self.approval_input_prequeued = false;
+                            self.approval_input_prequeued = 0;
                             // The prompt opened in this frame, before the
                             // operator could see it. The run loop reads the
-                            // event the terminal still holds at this moment:
-                            // anything buffered now was typed before the
-                            // prompt was visible, so it cannot be an answer
-                            // to it.
+                            // events the terminal still holds at this
+                            // moment: anything buffered now was typed
+                            // before the prompt was visible, so it cannot
+                            // be an answer to it.
                             self.approval_prompt_opened = true;
                         }
                     }
@@ -4669,6 +4707,69 @@ impl TuiApp {
         }
     }
 
+    /// Reload the skills from disk and, when what the agent's prompt is built
+    /// from changed, rebuild the agent (and the channel runtime, when one runs)
+    /// so the next turn uses the edited skills.
+    fn refresh_skills_and_reload_agent_if_changed(&mut self) {
+        // Compare skills before/after refresh so we only push a full
+        // `TurnRequest::Reload` to the agent when a skill was added, removed
+        // or edited. notify can fire on innocuous fs noise (editor temp
+        // files, mtime touches) — rebuilding the agent on every tick would
+        // respawn MCP servers and rerun discovery for nothing. The
+        // comparison covers each skill's content, not just its name: an
+        // edited `SKILL.md` keeps its name and still changes the prompt.
+        let prev = crate::skills::skill_fingerprints(&self.context.available_skills);
+        self.refresh_available_skills();
+        let new = crate::skills::skill_fingerprints(&self.context.available_skills);
+        if prev == new {
+            return;
+        }
+
+        // Push a full reload to the agent actor so the next turn's
+        // system prompt reflects the new skills. Uses the
+        // existing `TurnRequest::Reload` path (same as wizard
+        // close) — costs ~one Agent rebuild including MCP
+        // re-discovery, but only on a real skill add/remove/edit.
+        let id = self.next_reload_id();
+        let config = self.with_pending_model(self.config.clone());
+        let req_tx = self.context.req_tx.clone();
+        tokio::spawn(async move {
+            let _ = req_tx
+                .send(crate::tui::TurnRequest::Reload {
+                    id,
+                    config: Box::new(config),
+                })
+                .await;
+        });
+        let added: Vec<&String> = new.keys().filter(|k| !prev.contains_key(*k)).collect();
+        let removed: Vec<&String> = prev.keys().filter(|k| !new.contains_key(*k)).collect();
+        let edited: Vec<&String> = new
+            .iter()
+            .filter(|(k, digest)| prev.get(*k).is_some_and(|before| before != *digest))
+            .map(|(k, _)| k)
+            .collect();
+        tracing::info!(
+            target: "tui",
+            added = ?added,
+            removed = ?removed,
+            edited = ?edited,
+            "skills changed on disk — dispatching agent reload"
+        );
+        // The channel runtime bakes the skill list into its system
+        // prompt at build time (see `start_channels`), so the local
+        // agent reload above does not reach running channel listeners
+        // (Telegram/Discord/…). Restart the runtime in place — only
+        // when one is actually running — so the channel bot picks up the
+        // new skill set too. Skipped when no channels run, to avoid
+        // spurious teardown on skill edits in a pure local-chat session.
+        if self.channel_supervisor.is_some() {
+            let _ = self
+                .context
+                .append_system_message("✓ Skills changed — refreshing channel bot(s) now.");
+            self.restart_channels();
+        }
+    }
+
     fn drain_skill_reload_events(&mut self) {
         let mut should_reload = false;
         if let Some(watcher) = self.skills_watcher.as_mut() {
@@ -4680,62 +4781,7 @@ impl TuiApp {
             return;
         }
 
-        // Compare skills before/after refresh so we only push a full
-        // `TurnRequest::Reload` to the agent when the *set of skills*
-        // actually changed. notify can fire on innocuous fs noise
-        // (editor temp files, mtime touches) — rebuilding the agent on
-        // every tick would respawn MCP servers and rerun discovery for
-        // nothing.
-        let prev_keys: std::collections::HashSet<String> = self
-            .context
-            .available_skills
-            .iter()
-            .map(|s| s.name.clone())
-            .collect();
-        self.refresh_available_skills();
-        let new_keys: std::collections::HashSet<String> = self
-            .context
-            .available_skills
-            .iter()
-            .map(|s| s.name.clone())
-            .collect();
-        if prev_keys != new_keys {
-            // Push a full reload to the agent actor so the next turn's
-            // system prompt reflects the new skill list. Uses the
-            // existing `TurnRequest::Reload` path (same as wizard
-            // close) — costs ~one Agent rebuild including MCP
-            // re-discovery, but only on real skill add/remove.
-            let id = self.next_reload_id();
-            let config = self.with_pending_model(self.config.clone());
-            let req_tx = self.context.req_tx.clone();
-            tokio::spawn(async move {
-                let _ = req_tx
-                    .send(crate::tui::TurnRequest::Reload {
-                        id,
-                        config: Box::new(config),
-                    })
-                    .await;
-            });
-            tracing::info!(
-                target: "tui",
-                added = ?new_keys.difference(&prev_keys).collect::<Vec<_>>(),
-                removed = ?prev_keys.difference(&new_keys).collect::<Vec<_>>(),
-                "skills changed on disk — dispatching agent reload"
-            );
-            // The channel runtime bakes the skill list into its system
-            // prompt at build time (see `start_channels`), so the local
-            // agent reload above does not reach running channel listeners
-            // (Telegram/Discord/…). Restart the runtime in place — only
-            // when one is actually running — so the channel bot picks up the
-            // new skill set too. Skipped when no channels run, to avoid
-            // spurious teardown on skill edits in a pure local-chat session.
-            if self.channel_supervisor.is_some() {
-                let _ = self
-                    .context
-                    .append_system_message("✓ Skills changed — refreshing channel bot(s) now.");
-                self.restart_channels();
-            }
-        }
+        self.refresh_skills_and_reload_agent_if_changed();
 
         let items = self.skill_picker_items();
         let suppress_title = self.skill_deps_install_in_progress.is_some()
@@ -5347,104 +5393,185 @@ impl TuiApp {
     /// transient overlays (autocomplete dropdown, /help modal, streaming
     /// spinner).
     pub fn render(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
+        terminal.draw(|frame| self.draw_frame(frame))?;
+        Ok(())
+    }
+
+    /// The full-screen view that owns the frame, if one is open. Priority
+    /// order matches the old alt-screen path: login gate > setup overlay >
+    /// first-run wizard > list picker > info panel.
+    ///
+    /// This is the one place that lists the views that replace the frame, and
+    /// both the draw path and [`Self::approval_pane_visible`] read it, so a
+    /// view added here hides the approval pane and takes the answer keys
+    /// without a second edit. The exhaustive `match` in
+    /// [`Self::draw_full_screen_view`] makes the compiler ask for its drawing.
+    fn full_screen_view(&self) -> Option<FullScreenView> {
+        if self.login_gate.is_some() {
+            Some(FullScreenView::LoginGate)
+        } else if self.setup_overlay.is_some() {
+            Some(FullScreenView::SetupOverlay)
+        } else if self.first_run_wizard.is_some() {
+            Some(FullScreenView::FirstRunWizard)
+        } else if self.list_picker.is_some() {
+            Some(FullScreenView::ListPicker)
+        } else if self.info_panel.is_some() {
+            Some(FullScreenView::InfoPanel)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the approval pane is what the frame shows for a pending
+    /// prompt: no full-screen view has replaced it.
+    ///
+    /// An answer key counts only while this holds. A key pressed while a view
+    /// covers the pane belongs to that view, since the operator cannot see
+    /// the prompt it would answer.
+    fn approval_pane_visible(&self) -> bool {
+        self.full_screen_view().is_none()
+    }
+
+    /// Draw `view` over the whole frame. While an approval prompt waits, the
+    /// last row of the frame carries a one-line notice and the view gets the
+    /// rows above it, so the notice never overwrites the view's own footer.
+    /// A frame one row high has no room for a notice and gives the view the
+    /// row.
+    fn draw_full_screen_view(
+        &mut self,
+        view: FullScreenView,
+        frame: &mut ratatui::Frame,
+        area: Rect,
+    ) {
+        let notice_row = (self.pending_approval.is_some() && area.height >= 2).then(|| Rect {
+            y: area.y + area.height - 1,
+            height: 1,
+            ..area
+        });
+        let view_area = Rect {
+            height: area.height - u16::from(notice_row.is_some()),
+            ..area
+        };
+        match view {
+            FullScreenView::LoginGate => {
+                if let Some(gate) = self.login_gate.as_ref() {
+                    gate.render_fullscreen(frame, view_area);
+                }
+            }
+            FullScreenView::SetupOverlay => {
+                if let Some(overlay_state) = self.setup_overlay.as_mut() {
+                    overlay_state.render(frame, view_area);
+                }
+            }
+            FullScreenView::FirstRunWizard => {
+                if let Some(wizard) = self.first_run_wizard.as_mut() {
+                    wizard.render_fullscreen(frame, view_area);
+                }
+            }
+            FullScreenView::ListPicker => {
+                if let Some(picker) = self.list_picker.as_mut() {
+                    picker.render(frame, view_area);
+                }
+            }
+            FullScreenView::InfoPanel => {
+                if let Some(panel) = self.info_panel.as_ref() {
+                    panel.render(frame, view_area);
+                }
+            }
+        }
+        if let Some(row) = notice_row {
+            let text = one_row_within(
+                APPROVAL_WAITING_NOTICE,
+                usize::from(row.width).saturating_sub(1),
+            );
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    format!(" {text}"),
+                    Style::default()
+                        .fg(Color::Rgb(241, 196, 15))
+                        .add_modifier(Modifier::BOLD),
+                ))),
+                row,
+            );
+        }
+    }
+
+    /// Draw one frame: a full-screen view when one is open, otherwise the
+    /// chat layout with the composer or the approval pane.
+    fn draw_frame(&mut self, frame: &mut ratatui::Frame) {
+        let area = frame.area();
+
+        // Full-screen modals own the entire screen and clear their own area.
+        if let Some(view) = self.full_screen_view() {
+            self.draw_full_screen_view(view, frame, area);
+            return;
+        }
+
         let TuiApp {
             state,
             context,
             autocomplete,
             overlay,
-            list_picker,
-            info_panel,
-            stream_committed_chars,
             ..
         } = self;
-
-        let _ = stream_committed_chars; // kept on App for future re-introduction
         let pending_approval_snapshot = self.pending_approval.clone();
-        terminal.draw(|frame| {
-            let area = frame.area();
 
-            // Full-screen modals own the entire screen. Priority order matches
-            // the old alt-screen path: login gate > setup overlay > first-run
-            // wizard > list picker > info panel. Each clears its own area.
-            if let Some(gate) = self.login_gate.as_ref() {
-                gate.render_fullscreen(frame, area);
-                return;
-            }
-            if let Some(overlay_state) = self.setup_overlay.as_mut() {
-                overlay_state.render(frame, area);
-                return;
-            }
-            if let Some(wizard) = self.first_run_wizard.as_mut() {
-                wizard.render_fullscreen(frame, area);
-                return;
-            }
-            if let Some(picker) = list_picker.as_mut() {
-                picker.render(frame, area);
-                return;
-            }
-            if let Some(panel) = info_panel.as_ref() {
-                panel.render(frame, area);
-                return;
-            }
+        // Base chat layout (fullscreen): a scrollable chat pane on top, the
+        // composer (dynamic 1..=6 text rows, `needed_composer_rows`), and
+        // the status bar pinned at the very bottom.
+        let inner_w = area.width.saturating_sub(2).max(1);
+        // Remember the wrap width so Up/Down key handling moves the caret by
+        // the same visual rows the renderer draws.
+        context.last_composer_width = inner_w;
+        let text_rows = needed_composer_rows(&context.input_buffer, inner_w);
+        let composer_rows = composer_area_rows(text_rows, pending_approval_snapshot.is_some());
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(1),                // 0: chat pane
+                Constraint::Length(composer_rows), // 1: composer / approval prompt
+                Constraint::Length(1),             // 2: status bar
+            ])
+            .split(area);
 
-            // Base chat layout (fullscreen): a scrollable chat pane on top, the
-            // composer (dynamic 1..=6 text rows, `needed_composer_rows`), and
-            // the status bar pinned at the very bottom.
-            let inner_w = area.width.saturating_sub(2).max(1);
-            // Remember the wrap width so Up/Down key handling moves the caret by
-            // the same visual rows the renderer draws.
-            context.last_composer_width = inner_w;
-            let text_rows = needed_composer_rows(&context.input_buffer, inner_w);
-            let composer_rows = composer_area_rows(text_rows, pending_approval_snapshot.is_some());
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Min(1),                // 0: chat pane
-                    Constraint::Length(composer_rows), // 1: composer / approval prompt
-                    Constraint::Length(1),             // 2: status bar
-                ])
-                .split(area);
+        render_chat_pane(state, context, frame, chunks[0]);
 
-            render_chat_pane(state, context, frame, chunks[0]);
+        // When an approval is pending, the composer row swaps for the styled
+        // approval prompt — same height so the status bar stays put.
+        if let Some(ref req) = pending_approval_snapshot {
+            render_approval_pane(req, &context.input_buffer, frame, chunks[1]);
+        } else {
+            render_input_pane(context, frame, chunks[1]);
+        }
+        render_status_pane(context, state, frame, chunks[2]);
 
-            // When an approval is pending, the composer row swaps for the styled
-            // approval prompt — same height so the status bar stays put.
-            if let Some(ref req) = pending_approval_snapshot {
-                render_approval_pane(req, frame, chunks[1]);
-            } else {
-                render_input_pane(context, frame, chunks[1]);
+        // /help modal overlays the chat pane but leaves the composer usable.
+        if let Some(content) = overlay.as_ref() {
+            render_overlay_pane(content, frame, area);
+        }
+
+        // Slash-command dropdown, anchored just above the composer.
+        if autocomplete.is_visible() {
+            let input_area = chunks[1];
+            let space_above = input_area.y.saturating_sub(area.y);
+            let max_rows: u16 = 8;
+            let desired = (max_rows + 2).min(area.height.saturating_sub(1));
+            let popup_height = desired.min(space_above.max(input_area.height));
+            if popup_height >= 3 {
+                let popup_y = if space_above >= popup_height {
+                    input_area.y - popup_height
+                } else {
+                    input_area.y
+                };
+                let popup_area = Rect {
+                    x: input_area.x,
+                    y: popup_y,
+                    width: input_area.width,
+                    height: popup_height,
+                };
+                autocomplete.render(frame, popup_area);
             }
-            render_status_pane(context, state, frame, chunks[2]);
-
-            // /help modal overlays the chat pane but leaves the composer usable.
-            if let Some(content) = overlay.as_ref() {
-                render_overlay_pane(content, frame, area);
-            }
-
-            // Slash-command dropdown, anchored just above the composer.
-            if autocomplete.is_visible() {
-                let input_area = chunks[1];
-                let space_above = input_area.y.saturating_sub(area.y);
-                let max_rows: u16 = 8;
-                let desired = (max_rows + 2).min(area.height.saturating_sub(1));
-                let popup_height = desired.min(space_above.max(input_area.height));
-                if popup_height >= 3 {
-                    let popup_y = if space_above >= popup_height {
-                        input_area.y - popup_height
-                    } else {
-                        input_area.y
-                    };
-                    let popup_area = Rect {
-                        x: input_area.x,
-                        y: popup_y,
-                        width: input_area.width,
-                        height: popup_height,
-                    };
-                    autocomplete.render(frame, popup_area);
-                }
-            }
-        })?;
-        Ok(())
+        }
     }
 
     /// True when a full-screen modal (login gate, list picker, info panel,
@@ -5452,12 +5579,7 @@ impl TuiApp {
     /// owns keyboard input — used to gate paste-burst coalescing so a modal's
     /// own key handling isn't shadowed.
     fn modal_active(&self) -> bool {
-        self.login_gate.is_some()
-            || self.list_picker.is_some()
-            || self.info_panel.is_some()
-            || self.autocomplete.is_visible()
-            || self.setup_overlay.is_some()
-            || self.first_run_wizard.is_some()
+        self.full_screen_view().is_some() || self.autocomplete.is_visible()
     }
 
     /// Resolve a mouse position to a selection anchor, using the chat-pane
@@ -6131,11 +6253,7 @@ fn install_tui_tracing() {
     // already installed it, so this is the common case.
     crate::logging::install_log_bridge();
     let filter = crate::logging::default_env_filter();
-    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
-        .with_env_filter(filter)
-        .with_writer(std::sync::Mutex::new(file))
-        .with_ansi(false)
-        .finish();
+    let subscriber = crate::logging::build_subscriber(filter, Some(file));
 
     // `set_global_default` returns Err if a subscriber is already set; we
     // happily swallow that — main()'s subscriber would have been less
@@ -6715,6 +6833,87 @@ fn render_stream_preview_pane(
     frame.render_widget(paragraph, area);
 }
 
+/// The scrollback line written when an approval request arrives.
+///
+/// It names no answer key. The line is written once, when the request
+/// arrives, which may be while another prompt is still open and while the
+/// composer holds text, so a key list here could offer a key that is off by
+/// the time the operator reads it. The approval pane is the live guide: it
+/// shows which keys answer right now.
+fn approval_awaiting_line(req: &crate::security::PendingRequest) -> String {
+    format!(
+        "🔒 awaiting decision on `{}`\n    {}",
+        req.basename,
+        req.full_command.replace('\n', "\n    ")
+    )
+}
+
+/// The labels of the `y` and `F2` chips: what each answer grants, which
+/// depends on the gate that raised the request (see
+/// `resolve_pending_approval`, which carries the answer out).
+///
+/// - The unallowed-command gate: `y` allowlists the basename for the
+///   session, and `F2` also writes it to disk, which covers every later
+///   call of that command, not only this one.
+/// - The medium-risk gate: both keys give the same answer, a session grant
+///   for this basename at medium risk. Nothing is written to disk.
+/// - A high-risk command: both keys let this run proceed and hold nothing
+///   afterwards. Nothing is written to disk.
+fn approval_grant_labels(req: &crate::security::PendingRequest) -> (String, String) {
+    use crate::security::SessionScope;
+    match req.session_scope {
+        SessionScope::Command | SessionScope::None => (
+            "yes (session)".to_string(),
+            format!("always: any `{}`", req.basename),
+        ),
+        SessionScope::MediumRisk => (
+            "yes (session, medium risk)".to_string(),
+            "same, not saved".to_string(),
+        ),
+        SessionScope::HighRisk => (
+            "yes (this run only)".to_string(),
+            "same, not saved".to_string(),
+        ),
+    }
+}
+
+/// `text` on one row at most `columns` wide: newlines show as a marker, and a
+/// longer text is cut by display width and ends in an ellipsis.
+fn one_row_within(text: &str, columns: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let flat = text.replace('\n', " ⏎ ");
+    let width_of = |c: char| c.width().unwrap_or(0);
+    if flat.chars().map(width_of).sum::<usize>() <= columns {
+        return flat;
+    }
+    let mut cut = String::new();
+    let mut used = 0;
+    for c in flat.chars() {
+        if used + width_of(c) + 1 > columns {
+            break;
+        }
+        used += width_of(c);
+        cut.push(c);
+    }
+    cut.push('…');
+    cut
+}
+
+/// A view that replaces the whole frame, the approval pane included. See
+/// [`TuiApp::full_screen_view`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullScreenView {
+    LoginGate,
+    SetupOverlay,
+    FirstRunWizard,
+    ListPicker,
+    InfoPanel,
+}
+
+/// The line a full-screen view carries while an approval prompt waits behind
+/// it. The pane that names the answer keys is not on screen then.
+const APPROVAL_WAITING_NOTICE: &str = "Approval waiting, answer it once this view is closed.";
+
 /// Rows the approval prompt takes in the layout: two border rows, the
 /// command preview and the row of action chips.
 ///
@@ -6740,13 +6939,19 @@ const APPROVAL_PANE_ROWS: u16 = 4;
 /// preview and the row of action chips):
 ///
 /// ```text
-/// ╭ 🔒 Approval needed · cd ────────────────────────────╮
+/// ╭ 🔒 Approval needed · cd · from tui ─────────────────╮
 /// │ cd /home/.../skills/stocks && .venv/bin/python …   │
-/// │ [Y] yes (session)  [F2] always  [N] no  [Esc] deny  │
+/// │ y yes (session)  F2 always: any `cd`  n no  Esc deny│
 /// ╰─────────────────────────────────────────────────────╯
 /// ```
+///
+/// An answer key counts only into an empty composer, and the composer is
+/// hidden while this pane is up. `composer` is what it holds. When it holds
+/// text the same two rows show that text and the way to clear it instead of
+/// the preview and the chips, and only `Esc`, which still denies, keeps a chip.
 fn render_approval_pane(
     req: &crate::security::PendingRequest,
+    composer: &str,
     frame: &mut ratatui::Frame,
     area: Rect,
 ) {
@@ -6754,20 +6959,6 @@ fn render_approval_pane(
     let muted = Color::Rgb(150, 150, 150);
     let key_bg = Color::Rgb(241, 196, 15);
     let key_fg = Color::Rgb(20, 20, 20);
-
-    // Compress the command preview to a single line — multi-line
-    // heredocs (e.g. the stocks skill's `python3 - <<'PY' ... PY`)
-    // blow out the 4-row pane and bury the action chips. The full
-    // command was already shown in the system-message scrollback line
-    // when the request landed, so this preview is just enough context
-    // for the user to decide.
-    let one_line = req.full_command.replace('\n', " ⏎ ");
-    let preview = if one_line.chars().count() > 200 {
-        let head: String = one_line.chars().take(197).collect();
-        format!("{head}…")
-    } else {
-        one_line
-    };
 
     fn chip(
         key: &str,
@@ -6788,27 +6979,72 @@ fn render_approval_pane(
         ]
     }
 
-    let mut chip_spans: Vec<Span<'static>> = Vec::new();
-    chip_spans.extend(chip("Y", "yes (session)", key_bg, key_fg, muted));
-    // Says what it grants. "always (persist)" reads as "this command";
-    // allowlisting one long `curl` invocation permits EVERY future `curl`.
-    // The key is `F2`: `Persist` writes to disk, so it must not be the
-    // result of a single stray letter, and no letterpress can produce a
-    // function key.
-    let always_label = format!("always: any `{}`", req.basename);
-    chip_spans.extend(chip("F2", &always_label, key_bg, key_fg, muted));
-    chip_spans.extend(chip("N", "no", key_bg, key_fg, muted));
-    chip_spans.extend(chip("Esc", "deny", key_bg, key_fg, muted));
+    let body = if composer.is_empty() {
+        // Compress the command preview to a single line — multi-line
+        // heredocs (e.g. the stocks skill's `python3 - <<'PY' ... PY`)
+        // blow out the 4-row pane and bury the action chips. The full
+        // command was already shown in the system-message scrollback line
+        // when the request landed, so this preview is just enough context
+        // for the user to decide.
+        //
+        // The preview is cut to the row, because a preview that wraps pushes
+        // the chip row out of the pane and no answer key is left on screen.
+        // The cut keeps the start of the command and drops the tail.
+        let preview = one_row_within(&req.full_command, usize::from(area.width).saturating_sub(3));
 
-    let body = vec![
-        Line::from(vec![
-            Span::styled(" ", Style::default()),
-            Span::styled(preview, Style::default().fg(Color::Rgb(220, 220, 220))),
-        ]),
-        Line::from(chip_spans),
-    ];
+        // The letters are lowercase because only the unmodified lowercase key
+        // is guaranteed to answer: `Shift+Y` does not answer and types into
+        // the composer.
+        let (yes_label, persist_label) = approval_grant_labels(req);
+        let mut chip_spans: Vec<Span<'static>> = Vec::new();
+        chip_spans.extend(chip("y", &yes_label, key_bg, key_fg, muted));
+        // The key is `F2`: `Persist` writes to disk at the unallowed-command
+        // gate, so it must not be the result of a single stray letter, and no
+        // letterpress can produce a function key. That gate's label says it
+        // covers every call of the command ("always: any `curl`") because
+        // allowlisting one long `curl` invocation permits every future
+        // `curl`. The risk gates write nothing, and their label says so.
+        chip_spans.extend(chip("F2", &persist_label, key_bg, key_fg, muted));
+        chip_spans.extend(chip("n", "no", key_bg, key_fg, muted));
+        chip_spans.extend(chip("Esc", "deny", key_bg, key_fg, muted));
 
-    let title = Line::from(vec![
+        vec![
+            Line::from(vec![
+                Span::styled(" ", Style::default()),
+                Span::styled(preview, Style::default().fg(Color::Rgb(220, 220, 220))),
+            ]),
+            Line::from(chip_spans),
+        ]
+    } else {
+        // Text in the composer turns `y`, `F2` and `n` off: the letters belong
+        // to the message being typed. The composer is hidden while the pane is
+        // up, so the pane shows the text that blocks the keys and the way to
+        // clear it. `Esc` still denies, so it keeps its chip. The command
+        // preview gives way to this: it is back as soon as the composer is
+        // empty, and the full command is in the scrollback.
+        const LABEL: &str = " composer: \"";
+        // Border columns, the label and the closing quote.
+        let used_columns = 2 + LABEL.chars().count() + 1;
+        let room = usize::from(area.width).saturating_sub(used_columns).max(1);
+        let shown = one_row_within(composer, room);
+
+        let mut guide_spans = vec![Span::styled(
+            " y/F2/n off: clear the text (Backspace, Ctrl+U) to answer. ",
+            Style::default().fg(muted),
+        )];
+        guide_spans.extend(chip("Esc", "deny", key_bg, key_fg, muted));
+
+        vec![
+            Line::from(vec![
+                Span::styled(LABEL, Style::default().fg(muted)),
+                Span::styled(shown, Style::default().fg(Color::Rgb(220, 220, 220))),
+                Span::styled("\"", Style::default().fg(muted)),
+            ]),
+            Line::from(guide_spans),
+        ]
+    };
+
+    let mut title_spans = vec![
         Span::raw(" "),
         Span::styled(
             "🔒 Approval needed",
@@ -6821,13 +7057,18 @@ fn render_approval_pane(
                 .fg(Color::Rgb(255, 255, 255))
                 .add_modifier(Modifier::BOLD),
         ),
-        // Where it came from. An approval arriving from a chat channel was
-        // indistinguishable from one the operator triggered locally.
-        Span::styled(
-            format!(" · from {} ", req.channel),
+    ];
+    // Where it came from. An approval arriving from a chat channel was
+    // indistinguishable from one the operator triggered locally. A request
+    // with no channel says nothing: a bare " · from " would dangle.
+    let channel = req.channel.trim();
+    if !channel.is_empty() {
+        title_spans.push(Span::styled(
+            format!(" · from {channel} "),
             Style::default().fg(muted),
-        ),
-    ]);
+        ));
+    }
+    let title = Line::from(title_spans);
 
     let para = Paragraph::new(body)
         .block(
@@ -6923,7 +7164,7 @@ pub(super) mod test_support {
             actor_has_agent: true,
             pending_approval: None,
             approval_prompt_opened: false,
-            approval_input_prequeued: false,
+            approval_input_prequeued: 0,
             pending_reload: None,
             reload_seq: 0,
             model_picker_entries: None,
@@ -9252,6 +9493,11 @@ fn session_model_differs(recorded: &str, running: &str) -> bool {
 /// no network request class.
 pub(crate) fn check_model_buildable(config: &crate::config::Config) -> anyhow::Result<()> {
     let provider_name = config.default_provider.as_deref().unwrap_or("openrouter");
+    // A removed login name builds (a refusing provider), so the factory call
+    // below would pass it. Name the replacement instead of saving it.
+    if let Some(refusal) = crate::providers::removed_login_refusal(provider_name) {
+        anyhow::bail!("{refusal}");
+    }
     let model_name = config
         .default_model
         .as_deref()
@@ -9585,13 +9831,17 @@ pub async fn run_tui(tui_config: TuiConfig) -> Result<()> {
         ));
     }
 
-    // Idempotent first-run skill seeding: if the workspace skills dir
-    // is empty, drop the 5-skill starter pack (web-search, summarizer,
+    // First-run skill seeding: only when the profile's skills dir holds no
+    // skill at all, drop the five starter skills (web-search, summarizer,
     // research-assistant, scheduler-reminders, meeting-notes) so the
     // /skills picker has real content out of the box. Mirrors Hermes'
-    // bundled-skills-on-install UX. Best-effort — failure is logged but
+    // bundled-skills-on-install UX. A profile that already has any skill is
+    // not touched, so a pack the operator skipped or trimmed in
+    // `setup skills` stays that way. Best-effort — failure is logged but
     // doesn't block startup.
-    let _ = crate::skills::bundled::install_starter_pack(&profile);
+    if let Err(e) = crate::skills::bundled::seed_starter_pack_if_empty(&profile) {
+        tracing::warn!("starter pack seeding failed: {e:#}");
+    }
     // Load skills from the active workspace so /skills can browse them.
     // load_skills_with_config falls back to an empty vec on any error
     // (missing dir, malformed manifest, etc.) — never blocks startup.
@@ -9675,6 +9925,52 @@ pub async fn run_tui(tui_config: TuiConfig) -> Result<()> {
     Ok(())
 }
 
+/// What draining the terminal's queue at prompt-open found.
+struct QueuedDrain {
+    /// A resize was among the drained events: the terminal has to
+    /// repaint, or the resize leaves ghost rows behind.
+    resized: bool,
+    /// One of the drained events asked the app to quit.
+    quit: bool,
+}
+
+/// Drain the events the terminal already holds when an approval prompt
+/// opened.
+///
+/// `next` yields the next queued event, or `None` when the queue is
+/// empty. The run loop passes the terminal's queue; a test passes a list.
+///
+/// The whole queue is drained, not one event: a mouse move or a resize
+/// in front of a key used to leave that key free to answer, because only
+/// the first event was marked. Every key among the drained events is
+/// marked before it is handled, so none of them can answer — they were
+/// all typed before the operator could see the prompt. Events that are
+/// not keys keep their normal handling and never take a queued key's
+/// marking with them.
+async fn drain_queued_events<F>(app: &mut TuiApp, mut next: F) -> Result<QueuedDrain>
+where
+    F: FnMut() -> Result<Option<Event>>,
+{
+    let mut resized = false;
+    let mut quit = false;
+    while let Some(event) = next()? {
+        if matches!(event, Event::Resize(_, _)) {
+            resized = true;
+        }
+        // Only a key can answer the prompt, so only a key is marked. A
+        // mouse move or a resize says nothing about what the operator
+        // typed, and must not take a queued key's marking with it.
+        if matches!(event, Event::Key(_)) {
+            app.mark_approval_input_prequeued();
+        }
+        if matches!(app.handle_event(event).await?, EventResult::Quit) {
+            quit = true;
+            break;
+        }
+    }
+    Ok(QueuedDrain { resized, quit })
+}
+
 /// Inner event loop separated from terminal lifecycle for easier testing.
 async fn run_loop(
     app: &mut TuiApp,
@@ -9695,27 +9991,35 @@ async fn run_loop(
         // input was typed before the operator could see the prompt, so it
         // cannot be an answer.
         //
-        // The queued event is READ, not just polled for, and it is the
-        // event that carries the marker — so the marker lands on the input
-        // that was actually queued. Polling alone would flag whatever key
-        // came next, seconds later, and swallow a deliberate answer.
+        // The queued events are READ, not just polled for, and every key
+        // among them is marked — so the marking lands on the input that
+        // was actually queued, whatever its place in the queue. Polling
+        // alone would flag whatever key came next, seconds later, and
+        // swallow a deliberate answer.
         //
-        // Exactly one event is read: the rest of the queue belongs to the
-        // operator's next actions, which are deliberate by definition.
-        if app.take_approval_prompt_opened() && event::poll(std::time::Duration::ZERO)? {
-            let queued = event::read()?;
-            if matches!(queued, Event::Resize(_, _)) {
-                // A resize is not input: it says nothing about what the
-                // operator typed, so it must not take the next key's
-                // answering power with it. Repaint the terminal instead, so
-                // the resize does not leave ghost rows behind.
-                let _ = terminal.clear();
-            } else {
-                app.mark_approval_input_prequeued();
-                match app.handle_event(queued).await? {
-                    EventResult::Quit => break,
-                    EventResult::Continue => {}
+        // The whole queue the terminal holds is drained, not one event: a
+        // mouse move or a resize in front of a key used to leave that key
+        // free to answer. Events that are not keys keep their normal
+        // handling and never take a queued key's marking with them. A key
+        // read after the drain is the operator's deliberate answer.
+        if app.take_approval_prompt_opened() {
+            let drained = drain_queued_events(app, || -> Result<Option<Event>> {
+                if event::poll(std::time::Duration::ZERO)? {
+                    Ok(Some(event::read()?))
+                } else {
+                    Ok(None)
                 }
+            })
+            .await?;
+            if drained.resized {
+                // A resize is not input: it says nothing about what the
+                // operator typed, so it is not marked and it never takes a
+                // queued key's marking with it. Repaint the terminal instead,
+                // so the resize does not leave ghost rows behind.
+                let _ = terminal.clear();
+            }
+            if drained.quit {
+                break;
             }
         }
 
@@ -10170,6 +10474,12 @@ mod tests {
     /// configured channels. No channel was chosen.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_wizard_does_not_claim_channels_when_it_saved_only_a_policy() {
+        // The shared resource: the process environment.
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
+        // The shared resource: the process-global auto-start state.
+        let _auto_start = crate::test_autostart::AUTO_START_STATE_LOCK.lock().await;
         let dir = tempfile::tempdir().expect("tempdir");
         let (ctx, _req_rx, _events_tx) = crate::tui::context::TuiContext::test_context();
         let mut app = app_with_wizard_at_end(ctx, dir.path());
@@ -10196,6 +10506,12 @@ mod tests {
     /// still says so.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_wizard_claims_channels_when_it_saved_one() {
+        // The shared resource: the process environment.
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
+        // The shared resource: the process-global auto-start state.
+        let _auto_start = crate::test_autostart::AUTO_START_STATE_LOCK.lock().await;
         let dir = tempfile::tempdir().expect("tempdir");
         let (ctx, _req_rx, _events_tx) = crate::tui::context::TuiContext::test_context();
         let mut app = app_with_wizard_at_end(ctx, dir.path());
@@ -10237,6 +10553,12 @@ mod tests {
     /// test reaches no network.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_policy_only_change_still_restarts_the_listeners() {
+        // The shared resource: the process environment.
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
+        // The shared resource: the process-global auto-start state.
+        let _auto_start = crate::test_autostart::AUTO_START_STATE_LOCK.lock().await;
         let dir = tempfile::tempdir().expect("tempdir");
         let (ctx, _req_rx, _events_tx) = crate::tui::context::TuiContext::test_context();
         let mut app = super::test_support::app_with_profile_root(ctx, dir.path().to_path_buf());
@@ -10263,6 +10585,12 @@ mod tests {
     /// channel settings it never saved.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_policy_only_save_does_not_claim_channel_settings() {
+        // The shared resource: the process environment.
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
+        // The shared resource: the process-global auto-start state.
+        let _auto_start = crate::test_autostart::AUTO_START_STATE_LOCK.lock().await;
         let dir = tempfile::tempdir().expect("tempdir");
         let (ctx, _req_rx, _events_tx) = crate::tui::context::TuiContext::test_context();
         let mut app = super::test_support::app_with_profile_root(ctx, dir.path().to_path_buf());
@@ -10290,6 +10618,12 @@ mod tests {
     /// run that never touched the policy.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_save_that_changed_nothing_prints_no_line() {
+        // The shared resource: the process environment.
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
+        // The shared resource: the process-global auto-start state.
+        let _auto_start = crate::test_autostart::AUTO_START_STATE_LOCK.lock().await;
         let dir = tempfile::tempdir().expect("tempdir");
         let (ctx, _req_rx, _events_tx) = crate::tui::context::TuiContext::test_context();
         let mut app = super::test_support::app_with_profile_root(ctx, dir.path().to_path_buf());
@@ -10692,7 +11026,7 @@ mod tests {
             actor_has_agent: true,
             pending_approval: None,
             approval_prompt_opened: false,
-            approval_input_prequeued: false,
+            approval_input_prequeued: 0,
             pending_reload: None,
             reload_seq: 0,
             model_picker_entries: None,
@@ -10733,6 +11067,112 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(200), req_rx.recv())
             .await
             .is_err()
+    }
+
+    // ── a skill edit on disk reaches the agent ───────────────────
+    //
+    // The skills watcher fires on any change under the skills directories. The
+    // agent is rebuilt only when the skills differ, and "differ" has to include
+    // a skill's content: an edited `SKILL.md` keeps its name.
+
+    /// A TUI app whose workspace holds one skill, `notes`, with `body` as its
+    /// `SKILL.md`. Hands back the temp home and the guards that keep the
+    /// process environment pointed at it.
+    struct SkillReloadFixture {
+        app: TuiApp,
+        req_rx: tokio::sync::mpsc::Receiver<TurnRequest>,
+        skills_root: std::path::PathBuf,
+        _home: crate::test_env::HomeGuard,
+        _profile: crate::test_env::EnvGuard,
+        _open_skills: crate::test_env::EnvGuard,
+        _tmp: tempfile::TempDir,
+        // Declared last so the environment is restored while the lock is held.
+        _env_lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    async fn skill_reload_fixture(body: &str) -> SkillReloadFixture {
+        let env_lock = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let home = crate::test_env::HomeGuard::set(tmp.path());
+        let profile = crate::test_env::EnvGuard::unset("RANTAICLAW_PROFILE");
+        let open_skills = crate::test_env::EnvGuard::unset("RANTAICLAW_OPEN_SKILLS_ENABLED");
+
+        let (mut app, req_rx) = make_app_with_bridge_from_store(
+            SessionStore::in_memory().expect("store"),
+            "anthropic:test-model",
+        );
+        app.config.workspace_dir = tmp.path().join("workspace");
+        let skills_root = crate::skills::skills_dir(&app.config.workspace_dir);
+        std::fs::create_dir_all(skills_root.join("notes")).expect("skill dir");
+        std::fs::write(skills_root.join("notes").join("SKILL.md"), body).expect("write skill");
+        app.refresh_available_skills();
+        assert!(
+            app.context
+                .available_skills
+                .iter()
+                .any(|s| s.name == "notes"),
+            "the fixture skill must load"
+        );
+        SkillReloadFixture {
+            app,
+            req_rx,
+            skills_root,
+            _home: home,
+            _profile: profile,
+            _open_skills: open_skills,
+            _tmp: tmp,
+            _env_lock: env_lock,
+        }
+    }
+
+    #[tokio::test]
+    async fn editing_a_skill_body_reloads_the_agent() {
+        let mut fx = skill_reload_fixture("# Notes\nKeeps notes. Old instructions.\n").await;
+
+        std::fs::write(
+            fx.skills_root.join("notes").join("SKILL.md"),
+            "# Notes\nKeeps notes. New instructions.\n",
+        )
+        .expect("edit skill");
+        fx.app.refresh_skills_and_reload_agent_if_changed();
+
+        expect_reload(&mut fx.req_rx).await;
+        assert!(
+            fx.app
+                .context
+                .available_skills
+                .iter()
+                .any(|s| s.prompts.iter().any(|p| p.contains("New instructions"))),
+            "the app's own skill list holds the edited body"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_skill_does_not_reload_the_agent() {
+        let mut fx = skill_reload_fixture("# Notes\nKeeps notes.\n").await;
+
+        // The watcher fires on editor temp files and mtime touches too.
+        fx.app.refresh_skills_and_reload_agent_if_changed();
+
+        assert!(
+            no_second_reload(&mut fx.req_rx).await,
+            "a skill list that did not change must not rebuild the agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn adding_a_skill_reloads_the_agent() {
+        let mut fx = skill_reload_fixture("# Notes\nKeeps notes.\n").await;
+
+        std::fs::create_dir_all(fx.skills_root.join("summary")).expect("skill dir");
+        std::fs::write(
+            fx.skills_root.join("summary").join("SKILL.md"),
+            "# Summary\nSummarizes.\n",
+        )
+        .expect("write skill");
+        fx.app.refresh_skills_and_reload_agent_if_changed();
+
+        expect_reload(&mut fx.req_rx).await;
     }
 
     #[tokio::test]
@@ -10835,6 +11275,49 @@ mod tests {
                 .await
                 .is_err(),
             "no Reload is sent for a refused target"
+        );
+    }
+
+    /// A removed login name builds (a refusing provider), so the build check
+    /// passes it. `/model` must still refuse it with the replacement and keep
+    /// the provider, the status bar and the file as they were.
+    #[tokio::test]
+    async fn model_selection_refuses_a_removed_login_provider() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let (mut app, mut req_rx) = make_app_with_bridge_from_store(
+            SessionStore::in_memory().expect("store"),
+            "openai:old-model",
+        );
+        app.config.config_path = tmp.path().join("config.toml");
+        app.config.workspace_dir = tmp.path().to_path_buf();
+        app.config.default_provider = Some("openai".to_string());
+        app.config.default_model = Some("old-model".to_string());
+
+        app.apply_model_selection(Some("codex"), "gpt-5");
+
+        let expected = crate::providers::removed_login_refusal("codex")
+            .expect("codex is a removed login name");
+        let error = app.context.last_error.clone().unwrap_or_default();
+        assert!(
+            error.contains(expected),
+            "the refusal carries the replacement text: {error:?}"
+        );
+        assert!(
+            error.contains("OPENAI_API_KEY"),
+            "the refusal names the replacement key: {error:?}"
+        );
+        assert_eq!(app.context.model, "openai:old-model");
+        assert_eq!(app.config.default_provider.as_deref(), Some("openai"));
+        assert_eq!(app.config.default_model.as_deref(), Some("old-model"));
+        assert!(
+            !tmp.path().join("config.toml").exists(),
+            "nothing is saved for a removed login"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), req_rx.recv())
+                .await
+                .is_err(),
+            "no Reload is sent for a removed login"
         );
     }
 
@@ -10955,6 +11438,10 @@ mod tests {
     /// adopts it, so label, agent and file agree once everything settles.
     #[tokio::test]
     async fn a_hand_edit_during_a_switch_keeps_the_switch_and_its_model() {
+        // The shared resource: the process environment.
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
         let tmp = tempfile::TempDir::new().expect("tmp");
         let root = tmp.path().to_path_buf();
         let path = root.join("config.toml");
@@ -11182,6 +11669,10 @@ mod tests {
     /// otherwise "no second reload" would only mean the watcher was dead.
     #[tokio::test]
     async fn the_models_own_save_does_not_start_a_second_rebuild() {
+        // The shared resource: the process environment.
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
         let tmp = tempfile::TempDir::new().expect("tmp");
         let root = tmp.path().to_path_buf();
         let path = root.join("config.toml");
@@ -11394,6 +11885,10 @@ mod tests {
     /// pending slot clears.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_switch_landing_through_a_later_reloads_outcome_adopts_the_switch() {
+        // The shared resource: the process environment.
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
         let tmp = tempfile::TempDir::new().expect("tmp");
         let root = tmp.path().to_path_buf();
         let path = root.join("config.toml");
@@ -11606,6 +12101,10 @@ mod tests {
     /// the previously stuck switch no longer wedges the session.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn after_a_verdict_a_later_config_reload_takes_its_own_slot_and_moves_the_label() {
+        // The shared resource: the process environment.
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
         let tmp = tempfile::TempDir::new().expect("tmp");
         let root = tmp.path().to_path_buf();
         let path = root.join("config.toml");
@@ -11812,6 +12311,274 @@ mod tests {
         app.submit_input().await.unwrap();
 
         assert!(matches!(app.state, AppState::Quitting));
+    }
+
+    /// One Enter on a typed prefix must never run a command that changes the
+    /// conversation. `/u` matches `/undo` and `/usage`, and the dropdown
+    /// highlights the first row — `/undo`, which deletes the last exchange
+    /// from the store for good. The press may only complete the name.
+    #[tokio::test]
+    async fn enter_on_an_ambiguous_prefix_completes_the_name_and_runs_nothing() {
+        let store = SessionStore::in_memory().expect("store");
+        let mut app = make_app_from_store(store, "test-model");
+
+        // A user row in the store: this is what `/undo` would delete.
+        app.context.append_user_message("hello").expect("append");
+        let session_id = app.context.session_id.clone().expect("session");
+
+        app.context.input_buffer = "/u".to_string();
+        app.refresh_autocomplete();
+        assert_eq!(app.autocomplete.selected(), Some("/undo"));
+        assert_eq!(app.autocomplete.suggestion_count(), 2, "`/u` is ambiguous");
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            app.context.input_buffer.trim(),
+            "/undo",
+            "the press completes the name"
+        );
+        assert!(
+            app.context.messages.iter().any(|m| m.role == "user"),
+            "the exchange must survive: {:?}",
+            app.context.messages
+        );
+        let stored = app
+            .context
+            .session_store
+            .get_messages(&session_id)
+            .expect("messages");
+        assert!(
+            stored.iter().any(|m| m.role == "user"),
+            "the store must be untouched: {stored:?}"
+        );
+    }
+
+    /// `/n` matches only `/new`, and `/new` ends the session: one Enter on
+    /// the prefix may not start a new one.
+    #[tokio::test]
+    async fn enter_on_a_prefix_of_the_new_command_does_not_start_a_new_session() {
+        let store = SessionStore::in_memory().expect("store");
+        let mut app = make_app_from_store(store, "test-model");
+
+        app.context.append_user_message("hello").expect("append");
+        let first_session_id = app.context.session_id.clone().expect("session");
+
+        app.context.input_buffer = "/n".to_string();
+        app.refresh_autocomplete();
+        assert_eq!(app.autocomplete.selected(), Some("/new"));
+        assert_eq!(app.autocomplete.suggestion_count(), 1);
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+
+        assert_eq!(app.context.input_buffer.trim(), "/new");
+        assert_eq!(
+            app.context.session_id.as_deref(),
+            Some(first_session_id.as_str()),
+            "the session must not be replaced"
+        );
+        assert_eq!(
+            app.context.messages.len(),
+            1,
+            "the conversation must not be cleared"
+        );
+    }
+
+    /// An ambiguous prefix runs nothing, not even a command that only reads:
+    /// `/c` matches `/calls`, `/channels` and more, and the dropdown
+    /// highlights `/calls`. One press may only complete the name.
+    #[tokio::test]
+    async fn enter_on_an_ambiguous_prefix_does_not_run_a_read_only_command() {
+        let store = SessionStore::in_memory().expect("store");
+        let mut app = make_app_from_store(store, "test-model");
+
+        app.context.input_buffer = "/c".to_string();
+        app.refresh_autocomplete();
+        assert_eq!(app.autocomplete.selected(), Some("/calls"));
+        assert!(app.autocomplete.suggestion_count() > 1, "`/c` is ambiguous");
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+
+        assert_eq!(app.context.input_buffer.trim(), "/calls");
+        assert!(
+            app.scrollback_queue.is_empty(),
+            "the command must not have run: {:?}",
+            app.scrollback_queue
+        );
+    }
+
+    /// A prefix that matches exactly one row and names a command that only
+    /// reads still runs in one press: `/stat` is `/status`, which reports the
+    /// session and changes nothing.
+    #[tokio::test]
+    async fn enter_on_a_unique_prefix_of_a_read_only_command_runs_it() {
+        let store = SessionStore::in_memory().expect("store");
+        let mut app = make_app_from_store(store, "test-model");
+
+        app.context.input_buffer = "/stat".to_string();
+        app.refresh_autocomplete();
+        assert_eq!(app.autocomplete.selected(), Some("/status"));
+        assert_eq!(app.autocomplete.suggestion_count(), 1);
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+
+        assert!(
+            app.info_panel.is_some(),
+            "`/status` must have run: the status panel is what it opens"
+        );
+    }
+
+    /// `/help` takes an optional command name, so it is not a read-only
+    /// command: one Enter on its unique prefix only completes the name. The
+    /// bare `/help` opens the picker, and that must wait for a second Enter.
+    #[tokio::test]
+    async fn enter_on_a_unique_prefix_of_help_only_completes_the_name() {
+        let store = SessionStore::in_memory().expect("store");
+        let mut app = make_app_from_store(store, "test-model");
+
+        app.context.input_buffer = "/hel".to_string();
+        app.refresh_autocomplete();
+        assert_eq!(app.autocomplete.selected(), Some("/help"));
+        assert_eq!(app.autocomplete.suggestion_count(), 1);
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+
+        assert_eq!(app.context.input_buffer.trim(), "/help");
+        assert!(
+            app.list_picker.is_none(),
+            "the picker must not open on the first Enter"
+        );
+    }
+
+    /// The fully typed name still runs: `/undo` + Enter undoes, as it always
+    /// did. What changed is the typed prefix, not the command.
+    #[tokio::test]
+    async fn enter_on_a_fully_typed_command_still_runs_it() {
+        let store = SessionStore::in_memory().expect("store");
+        let mut app = make_app_from_store(store, "test-model");
+
+        app.context.append_user_message("hello").expect("append");
+        let session_id = app.context.session_id.clone().expect("session");
+
+        app.context.input_buffer = "/undo".to_string();
+        app.refresh_autocomplete();
+        assert_eq!(app.autocomplete.selected(), Some("/undo"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+
+        assert!(
+            !app.context.messages.iter().any(|m| m.role == "user"),
+            "the exchange must be undone: {:?}",
+            app.context.messages
+        );
+        let stored = app
+            .context
+            .session_store
+            .get_messages(&session_id)
+            .expect("messages");
+        assert!(
+            !stored.iter().any(|m| m.role == "user"),
+            "the store must no longer hold the undone exchange: {stored:?}"
+        );
+    }
+
+    /// `/quit` ends the application, so one Enter on a typed prefix may not
+    /// run it: the press completes the name, and the fully typed name runs.
+    #[tokio::test]
+    async fn enter_on_a_partial_no_argument_command_only_completes_the_name() {
+        let store = SessionStore::in_memory().expect("store");
+        let mut app = make_app_from_store(store, "test-model");
+
+        app.context.input_buffer = "/qu".to_string();
+        app.refresh_autocomplete();
+        assert_eq!(app.autocomplete.selected(), Some("/quit"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            app.context.input_buffer.trim(),
+            "/quit",
+            "the press completes the name"
+        );
+        assert!(
+            matches!(app.state, AppState::Ready),
+            "one Enter on a prefix must not quit the application"
+        );
+
+        // The fully typed name still runs.
+        app.context.input_buffer = "/quit".to_string();
+        app.refresh_autocomplete();
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(
+            matches!(app.state, AppState::Quitting),
+            "the fully typed name runs"
+        );
+    }
+
+    /// An alias row of a command that ends the application completes too:
+    /// `/exi` is the alias `/exit`, and `/exit` quits.
+    #[tokio::test]
+    async fn enter_on_a_partial_alias_of_a_mutating_command_only_completes_the_name() {
+        let store = SessionStore::in_memory().expect("store");
+        let mut app = make_app_from_store(store, "test-model");
+
+        app.context.input_buffer = "/exi".to_string();
+        app.refresh_autocomplete();
+        assert_eq!(app.autocomplete.selected(), Some("/exit"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+
+        assert_eq!(app.context.input_buffer.trim(), "/exit");
+        assert!(
+            matches!(app.state, AppState::Ready),
+            "one Enter on a prefix must not quit the application"
+        );
+    }
+
+    /// A command that takes an argument keeps the two-step behavior: Enter
+    /// completes the name and leaves the cursor for the argument. `/mod` has
+    /// the single completion `/model`.
+    #[tokio::test]
+    async fn enter_on_a_partial_argument_command_only_completes_the_name() {
+        let store = SessionStore::in_memory().expect("store");
+        let mut app = make_app_from_store(store, "test-model");
+
+        app.context.input_buffer = "/mod".to_string();
+        app.refresh_autocomplete();
+        assert_eq!(app.autocomplete.selected(), Some("/model"));
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+
+        assert_eq!(app.context.input_buffer, "/model ");
+        assert!(
+            matches!(app.state, AppState::Ready),
+            "an argument-taking command must wait for its argument"
+        );
+        assert!(
+            app.scrollback_queue.is_empty(),
+            "nothing may have been submitted: {:?}",
+            app.scrollback_queue
+        );
     }
 
     #[tokio::test]
@@ -15115,6 +15882,10 @@ mod autonomy_live_level_tests {
     /// deferred rebuild.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_tui_watcher_path_applies_the_new_level_to_the_running_policy() {
+        // The shared resource: the process environment.
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
         let dir = tempfile::tempdir().expect("tempdir");
         let (mut ctx, _req_rx, _events_tx) = crate::tui::context::TuiContext::test_context();
         let policy = Arc::new(crate::security::SecurityPolicy::from_config(
@@ -15152,6 +15923,10 @@ mod autonomy_live_level_tests {
     /// still answers it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_tui_watcher_path_applies_a_tightening_and_leaves_an_open_prompt() {
+        // The shared resource: the process environment.
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
         let dir = tempfile::tempdir().expect("tempdir");
         let (mut ctx, _req_rx, _events_tx) = crate::tui::context::TuiContext::test_context();
         let policy = Arc::new(crate::security::SecurityPolicy::from_config(
@@ -15329,7 +16104,12 @@ mod autonomy_live_level_tests {
     /// fingerprint starts empty, so the very first tick always looks new.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_tui_reload_reads_the_config_file_the_watcher_watches() {
+        // The shared resource: the process environment.
         let _env = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
+        // The shared resource: the process-global auto-start state.
+        let _auto_start = crate::test_autostart::AUTO_START_STATE_LOCK.lock().await;
         let flat = tempfile::tempdir().expect("flat config dir");
         let _config_dir = crate::test_env::EnvGuard::set("RANTAICLAW_CONFIG_DIR", flat.path());
         // The profile lives somewhere else entirely — the split state the
@@ -15501,7 +16281,11 @@ mod approval_answer_tests {
     use super::*;
     use crate::security::Decision;
     use crate::tui::async_bridge::TurnRequest;
-    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseEvent,
+        MouseEventKind,
+    };
+    use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
@@ -15519,7 +16303,7 @@ mod approval_answer_tests {
         shown_id: uuid::Uuid,
         /// One handle per blocked call, in the order the requests were made.
         handles: Vec<tokio::task::JoinHandle<Decision>>,
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
     }
 
     impl ApprovalFixture {
@@ -15635,7 +16419,7 @@ mod approval_answer_tests {
             req_rx,
             shown_id: shown.id,
             handles,
-            _dir: dir,
+            dir,
         }
     }
 
@@ -15783,12 +16567,12 @@ mod approval_answer_tests {
     }
 
     /// An event that is not input — a focus change, a mouse move, a resize —
-    /// is not an answer, and it must not take the answering power of the
-    /// *next* key with it: that key may well be a deliberate answer typed
-    /// seconds later, and swallowing it would leave a prompt the operator
-    /// cannot dismiss.
+    /// is not an answer, and it does not take a queued key's marking with
+    /// it: the marking belongs to the key it was made for, so the key
+    /// behind the mouse move keeps its marking and cannot answer either.
+    /// The key after that one is deliberate again.
     #[tokio::test]
-    async fn a_non_key_event_does_not_swallow_the_next_answer() {
+    async fn a_non_key_event_does_not_take_a_queued_keys_marking() {
         let mut f = fixture_with(&["curl"]).await;
         f.app.mark_approval_input_prequeued();
 
@@ -15802,10 +16586,175 @@ mod approval_answer_tests {
             .await
             .unwrap();
 
+        assert!(
+            f.approvals.is_pending(f.shown_id),
+            "the queued key keeps its marking across a non-key event"
+        );
+
+        // The marking is spent by the key it belonged to, so the next key
+        // reaches the prompt. Esc answers even with text in the composer,
+        // and the queued 'y' above put its letter there.
+        f.app
+            .handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .await
+            .unwrap();
+
+        assert!(
+            !f.approvals.is_pending(f.shown_id),
+            "the key after the queued one is a deliberate answer"
+        );
+    }
+
+    /// Drive the run loop the way it runs at a prompt opening: the queue
+    /// the terminal already holds is drained, and the events that are read
+    /// afterwards go through the normal read path.
+    ///
+    /// A drain that takes the whole queue leaves nothing over, and the
+    /// second phase is where a key typed after the prompt was visible
+    /// goes. The second phase is also what a drain that stops early
+    /// leaks into: the events it left behind are read one by one, as the
+    /// operator types them, so a queued key would answer there.
+    async fn run_loop_at_prompt_open(
+        f: &mut ApprovalFixture,
+        mut queue: VecDeque<Event>,
+    ) -> QueuedDrain {
+        let drained = drain_queued_events(&mut f.app, || Ok(queue.pop_front()))
+            .await
+            .unwrap();
+        while let Some(event) = queue.pop_front() {
+            f.app.handle_event(event).await.unwrap();
+        }
+        drained
+    }
+
+    /// A mouse move that was queued when the prompt opened must not take
+    /// the queued key's answering power with it: the key was typed before
+    /// the operator could see the prompt, so it cannot answer.
+    #[tokio::test]
+    async fn a_queued_mouse_move_does_not_let_the_queued_key_answer() {
+        let mut f = fixture_with(&["curl"]).await;
+
+        let drained = run_loop_at_prompt_open(
+            &mut f,
+            VecDeque::from(vec![
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    column: 0,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                Event::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+            ]),
+        )
+        .await;
+
+        assert!(!drained.quit, "a queued event must not quit the app");
+        assert!(
+            f.approvals.is_pending(f.shown_id),
+            "a key that was queued when the prompt opened must not answer it"
+        );
+        let _ = f.decision().await;
+    }
+
+    /// A queue holding only a mouse move marks nothing: the move is not a key,
+    /// so it leaves no marking behind to swallow the first deliberate answer
+    /// typed afterwards into the empty composer.
+    #[tokio::test]
+    async fn a_queued_mouse_move_alone_does_not_swallow_the_next_answer() {
+        let mut f = fixture_with(&["curl"]).await;
+
+        let drained = run_loop_at_prompt_open(
+            &mut f,
+            VecDeque::from(vec![Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            })]),
+        )
+        .await;
+        assert!(!drained.quit, "a queued event must not quit the app");
+
+        f.app
+            .handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE,
+            )))
+            .await
+            .unwrap();
+
         assert_eq!(
             f.decision().await,
             Decision::Session,
-            "a deliberate answer after a non-key event must still answer"
+            "a deliberate key after a lone queued mouse move answers the prompt"
+        );
+    }
+
+    /// A queue that mixes a kitty release, a chord and a letter answers
+    /// nothing: every one of them was typed before the operator could see
+    /// the prompt.
+    #[tokio::test]
+    async fn a_queued_release_and_chord_do_not_answer_the_prompt() {
+        let mut f = fixture_with(&["curl"]).await;
+
+        run_loop_at_prompt_open(
+            &mut f,
+            VecDeque::from(vec![
+                Event::Key(KeyEvent {
+                    code: KeyCode::Char('y'),
+                    modifiers: KeyModifiers::NONE,
+                    kind: KeyEventKind::Release,
+                    state: KeyEventState::NONE,
+                }),
+                Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+                Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+            ]),
+        )
+        .await;
+
+        assert!(
+            f.approvals.is_pending(f.shown_id),
+            "no queued key may answer the prompt"
+        );
+        let _ = f.decision().await;
+    }
+
+    /// A key that is read after the drain answers: the drain marked every
+    /// key it found, and every marking was spent by the key it belonged
+    /// to — including the release half of a queued keystroke, which types
+    /// nothing but still spends its marking.
+    #[tokio::test]
+    async fn a_key_read_after_the_drain_answers() {
+        let mut f = fixture_with(&["curl"]).await;
+
+        run_loop_at_prompt_open(
+            &mut f,
+            VecDeque::from(vec![
+                Event::Key(KeyEvent {
+                    code: KeyCode::Char('y'),
+                    modifiers: KeyModifiers::NONE,
+                    kind: KeyEventKind::Release,
+                    state: KeyEventState::NONE,
+                }),
+                // A chord types no text into the composer, so the composer
+                // stays empty and the deliberate key below can answer.
+                Event::Key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            ]),
+        )
+        .await;
+
+        f.app
+            .handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char('y'),
+                KeyModifiers::NONE,
+            )))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            f.decision().await,
+            Decision::Session,
+            "a key read after the drain is a deliberate answer"
         );
     }
 
@@ -15821,8 +16770,8 @@ mod approval_answer_tests {
             .await
             .unwrap();
 
-        assert!(
-            !f.app.approval_input_prequeued,
+        assert_eq!(
+            f.app.approval_input_prequeued, 0,
             "the marker must not reach the next prompt"
         );
         let shown = f
@@ -15957,8 +16906,8 @@ mod approval_answer_tests {
             .await
             .unwrap();
 
-        assert!(
-            !f.app.approval_input_prequeued,
+        assert_eq!(
+            f.app.approval_input_prequeued, 0,
             "the marker must not survive the prompt it belonged to"
         );
         let next = f
@@ -15991,8 +16940,8 @@ mod approval_answer_tests {
 
         f.app.handle_command("allow curl").await.unwrap();
 
-        assert!(
-            !f.app.approval_input_prequeued,
+        assert_eq!(
+            f.app.approval_input_prequeued, 0,
             "the marker must not survive the prompt it belonged to"
         );
         let next = f
@@ -16110,25 +17059,84 @@ mod approval_answer_tests {
         assert_eq!(f.app.context.input_buffer, "/allow gv1");
     }
 
-    /// The approval pane, rendered the way the layout renders it.
-    fn approval_pane_text(
+    /// The approval pane, rendered the way the layout renders it, as the
+    /// terminal buffer.
+    fn approval_pane_buffer(
         req: &crate::security::PendingRequest,
+        composer: &str,
         width: u16,
         height: u16,
-    ) -> String {
+    ) -> ratatui::buffer::Buffer {
         use ratatui::backend::TestBackend;
         use ratatui::Terminal;
         let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
         term.draw(|f| {
             let area = f.area();
-            render_approval_pane(req, f, area);
+            render_approval_pane(req, composer, f, area);
         })
         .unwrap();
-        let buf = term.backend().buffer().clone();
+        term.backend().buffer().clone()
+    }
+
+    /// The approval pane as one string, row after row.
+    fn approval_pane_text(
+        req: &crate::security::PendingRequest,
+        composer: &str,
+        width: u16,
+        height: u16,
+    ) -> String {
+        let buf = approval_pane_buffer(req, composer, width, height);
         (0..height)
             .flat_map(|y| (0..width).map(move |x| (x, y)))
             .map(|(x, y)| buf[(x, y)].symbol().to_string())
             .collect()
+    }
+
+    /// The key labels the pane draws as chips: every run of cells with a
+    /// background colour. Only the chips carry one, so this is what the pane
+    /// offers as a key to press.
+    fn approval_pane_chip_keys(
+        req: &crate::security::PendingRequest,
+        composer: &str,
+        width: u16,
+        height: u16,
+    ) -> Vec<String> {
+        let buf = approval_pane_buffer(req, composer, width, height);
+        let mut keys = Vec::new();
+        for y in 0..height {
+            let mut run = String::new();
+            for x in 0..width {
+                let cell = &buf[(x, y)];
+                if cell.bg == ratatui::style::Color::Reset {
+                    if !run.trim().is_empty() {
+                        keys.push(run.trim().to_string());
+                    }
+                    run.clear();
+                } else {
+                    run.push_str(cell.symbol());
+                }
+            }
+            if !run.trim().is_empty() {
+                keys.push(run.trim().to_string());
+            }
+        }
+        keys
+    }
+
+    /// A pending request for the render tests.
+    fn pane_request(
+        channel: &str,
+        scope: crate::security::SessionScope,
+    ) -> crate::security::PendingRequest {
+        crate::security::PendingRequest {
+            id: uuid::Uuid::new_v4(),
+            basename: "curl".to_string(),
+            full_command: "curl https://example.com".to_string(),
+            channel: channel.to_string(),
+            reply_target: String::new(),
+            created_at: 0,
+            session_scope: scope,
+        }
     }
 
     /// The pane must show every answer key. An operator cannot use a key
@@ -16136,22 +17144,199 @@ mod approval_answer_tests {
     /// of chips has to fit in the rows the layout gives the pane.
     #[test]
     fn the_approval_pane_shows_the_persist_chord() {
-        let req = crate::security::PendingRequest {
-            id: uuid::Uuid::new_v4(),
-            basename: "curl".to_string(),
-            full_command: "curl https://example.com".to_string(),
-            channel: "tui".to_string(),
-            reply_target: String::new(),
-            created_at: 0,
-            session_scope: crate::security::SessionScope::None,
-        };
+        let req = pane_request("tui", crate::security::SessionScope::None);
 
-        let text = approval_pane_text(&req, 100, composer_area_rows(1, true));
+        let text = approval_pane_text(&req, "", 100, composer_area_rows(1, true));
 
         for expected in ["F2", "yes (session)", "no", "deny"] {
             assert!(
                 text.contains(expected),
                 "the pane must show `{expected}`: {text:?}"
+            );
+        }
+    }
+
+    /// With an empty composer the answer keys work, so the pane draws all
+    /// four chips. The letters are lowercase because only the unmodified
+    /// lowercase key is guaranteed to answer: a shifted letter types into
+    /// the composer instead.
+    #[test]
+    fn the_approval_pane_offers_the_lowercase_answer_keys_when_the_composer_is_empty() {
+        let req = pane_request("tui", crate::security::SessionScope::None);
+
+        let keys = approval_pane_chip_keys(&req, "", 100, composer_area_rows(1, true));
+
+        assert_eq!(keys, ["y", "F2", "n", "Esc"]);
+    }
+
+    /// Text in the composer turns `y`, `F2` and `n` off. The pane shows the
+    /// text that blocks them and the way out, and offers only `Esc`, the one
+    /// key that still answers.
+    #[test]
+    fn the_approval_pane_shows_the_composer_text_and_offers_only_esc_while_it_holds_text() {
+        let req = pane_request("tui", crate::security::SessionScope::None);
+        let height = composer_area_rows(1, true);
+
+        let text = approval_pane_text(&req, "half a message", 100, height);
+        let keys = approval_pane_chip_keys(&req, "half a message", 100, height);
+
+        assert!(
+            text.contains("half a message"),
+            "the pane must show the text that blocks the keys: {text:?}"
+        );
+        assert!(
+            text.contains("Backspace") && text.contains("Ctrl+U"),
+            "the pane must name the ways to clear the composer: {text:?}"
+        );
+        assert_eq!(
+            keys,
+            ["Esc"],
+            "only Esc answers while the composer holds text"
+        );
+        assert!(
+            !text.contains("yes (session)") && !text.contains("always:"),
+            "no answer chip may read as live: {text:?}"
+        );
+    }
+
+    /// A multi-line composer shows on one row, and a long one is cut by
+    /// display width, so a wide character at the cut cannot split.
+    #[test]
+    fn the_approval_pane_flattens_and_truncates_the_composer_text() {
+        let req = pane_request("tui", crate::security::SessionScope::None);
+        let height = composer_area_rows(1, true);
+
+        let multiline = approval_pane_text(&req, "first\nsecond", 100, height);
+        assert!(
+            multiline.contains("first ⏎ second"),
+            "a newline must show as a marker on one row: {multiline:?}"
+        );
+
+        let long = "é".repeat(500);
+        let text = approval_pane_text(&req, &long, 100, height);
+        assert!(text.contains('…'), "a long composer must be cut: {text:?}");
+        assert!(
+            text.contains("Backspace"),
+            "the way out must stay on screen with a long composer: {text:?}"
+        );
+
+        // Wide characters take two columns each, so a cut by character count
+        // would wrap the row and push the way out off the pane.
+        let wide = "世".repeat(200);
+        let text = approval_pane_text(&req, &wide, 80, height);
+        assert!(text.contains('…'), "a long composer must be cut: {text:?}");
+        assert!(
+            text.contains("Backspace") && text.contains("deny"),
+            "the way out must stay on screen with wide characters: {text:?}"
+        );
+    }
+
+    /// The medium-risk gate gives one answer for `y` and `F2`: a session
+    /// grant for medium-risk commands that writes nothing to disk.
+    #[test]
+    fn the_approval_pane_says_a_medium_risk_answer_is_a_session_grant_that_is_not_saved() {
+        let req = pane_request("tui", crate::security::SessionScope::MediumRisk);
+
+        let text = approval_pane_text(&req, "", 80, composer_area_rows(1, true));
+
+        assert!(
+            text.contains("yes (session, medium risk)"),
+            "the y chip must say the grant is for medium risk: {text:?}"
+        );
+        assert!(
+            text.contains("same, not saved"),
+            "the F2 chip must say it saves nothing: {text:?}"
+        );
+        assert!(
+            !text.contains("always:"),
+            "the risk gate has no allowlist entry to promise: {text:?}"
+        );
+        assert!(
+            text.contains("deny"),
+            "the chips must fit the pane at 80 columns: {text:?}"
+        );
+    }
+
+    /// A high-risk command holds nothing past this run, so neither chip may
+    /// say "session".
+    #[test]
+    fn the_approval_pane_says_a_high_risk_answer_covers_this_run_only() {
+        let req = pane_request("tui", crate::security::SessionScope::HighRisk);
+
+        let text = approval_pane_text(&req, "", 80, composer_area_rows(1, true));
+
+        assert!(
+            text.contains("yes (this run only)"),
+            "the y chip must say the grant covers this run: {text:?}"
+        );
+        assert!(
+            text.contains("same, not saved"),
+            "the F2 chip must say it saves nothing: {text:?}"
+        );
+        assert!(
+            !text.contains("session") && !text.contains("always:"),
+            "a high-risk answer holds nothing for the session: {text:?}"
+        );
+    }
+
+    /// The unallowed-command gate keeps its text: `y` allowlists the command
+    /// for the session and `F2` writes the allowlist entry to disk.
+    #[test]
+    fn the_approval_pane_keeps_the_allowlist_chips_for_the_command_gate() {
+        for scope in [
+            crate::security::SessionScope::Command,
+            crate::security::SessionScope::None,
+        ] {
+            let req = pane_request("tui", scope);
+
+            let text = approval_pane_text(&req, "", 100, composer_area_rows(1, true));
+
+            assert!(text.contains("yes (session)"), "{scope:?}: {text:?}");
+            assert!(text.contains("always: any `curl`"), "{scope:?}: {text:?}");
+        }
+    }
+
+    /// A request with no channel has nothing to say about where it came
+    /// from, so the title must not end on a dangling "from".
+    #[test]
+    fn the_approval_pane_title_omits_the_source_when_the_channel_is_empty() {
+        for channel in ["", "   "] {
+            let req = pane_request(channel, crate::security::SessionScope::None);
+
+            let text = approval_pane_text(&req, "", 100, composer_area_rows(1, true));
+
+            assert!(
+                !text.contains("from"),
+                "channel {channel:?} must leave no `from` in the title: {text:?}"
+            );
+        }
+    }
+
+    /// A request from a channel names it in the title.
+    #[test]
+    fn the_approval_pane_title_names_the_channel_a_request_came_from() {
+        let req = pane_request("telegram", crate::security::SessionScope::None);
+
+        let text = approval_pane_text(&req, "", 100, composer_area_rows(1, true));
+
+        assert!(text.contains("from telegram"), "{text:?}");
+    }
+
+    /// The line the scrollback gets when a request arrives is written once,
+    /// before any key state is known, so it must name no answer key: the
+    /// pane is the live guide and a stale list could offer a key that is off.
+    #[test]
+    fn the_awaiting_decision_line_names_the_request_and_no_answer_key() {
+        let req = pane_request("tui", crate::security::SessionScope::None);
+
+        let line = approval_awaiting_line(&req);
+
+        assert!(line.contains("`curl`"), "{line:?}");
+        assert!(line.contains("curl https://example.com"), "{line:?}");
+        for key in ["Y", "F2", "Esc", "press"] {
+            assert!(
+                !line.contains(key),
+                "the line must not list `{key}`: {line:?}"
             );
         }
     }
@@ -16171,5 +17356,469 @@ mod approval_answer_tests {
             6,
             "four text rows plus two border rows"
         );
+    }
+
+    /// The five full-screen views that replace the whole frame, the pane
+    /// included.
+    #[derive(Clone, Copy, Debug)]
+    enum FullScreenViewUnderTest {
+        ListPicker,
+        InfoPanel,
+        SetupOverlay,
+        FirstRunWizard,
+        LoginGate,
+    }
+
+    const FULL_SCREEN_VIEWS: [FullScreenViewUnderTest; 5] = [
+        FullScreenViewUnderTest::ListPicker,
+        FullScreenViewUnderTest::InfoPanel,
+        FullScreenViewUnderTest::SetupOverlay,
+        FullScreenViewUnderTest::FirstRunWizard,
+        FullScreenViewUnderTest::LoginGate,
+    ];
+
+    /// Open `view` on `app`. The setup overlay carries a text prompt, so a
+    /// letter typed into it has somewhere to land.
+    fn open_full_screen_view(
+        app: &mut TuiApp,
+        view: FullScreenViewUnderTest,
+        profile_root: &std::path::Path,
+    ) {
+        match view {
+            FullScreenViewUnderTest::ListPicker => {
+                app.list_picker = Some(crate::tui::widgets::ListPicker::new(
+                    crate::tui::widgets::ListPickerKind::Session,
+                    "Resume Session",
+                    vec![crate::tui::widgets::ListPickerItem {
+                        key: "session_a".to_string(),
+                        primary: "session_a".to_string(),
+                        secondary: String::new(),
+                        disabled: false,
+                    }],
+                    None,
+                    "No past sessions to resume.",
+                ));
+            }
+            FullScreenViewUnderTest::InfoPanel => {
+                app.info_panel = Some(crate::tui::widgets::InfoPanel::new("Details"));
+            }
+            FullScreenViewUnderTest::SetupOverlay => {
+                let mut overlay = crate::tui::SetupOverlayState::new("Setup");
+                overlay.handle_event(crate::onboard::provision::ProvisionEvent::Prompt {
+                    id: "api_key".into(),
+                    label: "API key".into(),
+                    default: None,
+                    secret: false,
+                });
+                app.setup_overlay = Some(overlay);
+            }
+            FullScreenViewUnderTest::FirstRunWizard => {
+                app.first_run_wizard =
+                    Some(crate::tui::FirstRunWizard::new(crate::profile::Profile {
+                        name: "default".to_string(),
+                        root: profile_root.to_path_buf(),
+                    }));
+            }
+            FullScreenViewUnderTest::LoginGate => {
+                app.login_gate = Some(crate::tui::LoginGateState::new(None));
+            }
+        }
+    }
+
+    /// Press `code` with no modifiers.
+    async fn press(app: &mut TuiApp, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+            .await
+            .unwrap();
+    }
+
+    /// While a full-screen view hides the pane, an answer key is a key for
+    /// that view. A `y` typed into a picker filter once answered the prompt
+    /// for a command the operator had never seen.
+    #[tokio::test]
+    async fn answer_keys_typed_into_a_full_screen_view_do_not_answer_the_prompt() {
+        for view in FULL_SCREEN_VIEWS {
+            let mut f = fixture_with(&["curl"]).await;
+            let root = f.dir.path().to_path_buf();
+            open_full_screen_view(&mut f.app, view, &root);
+
+            for code in [
+                KeyCode::Char('y'),
+                KeyCode::Char('n'),
+                KeyCode::Char('Y'),
+                KeyCode::Char('N'),
+                KeyCode::F(2),
+            ] {
+                press(&mut f.app, code).await;
+            }
+
+            assert!(
+                f.approvals.is_pending(f.shown_id),
+                "{view:?}: the request must still be waiting for an answer"
+            );
+            assert!(
+                f.app.pending_approval.is_some(),
+                "{view:?}: the prompt must stay open"
+            );
+            let (allowlist, on_disk) = f.allowlist();
+            assert!(
+                allowlist.is_empty() && !on_disk,
+                "{view:?}: nothing may be granted: {allowlist:?}"
+            );
+            assert!(
+                f.req_rx.try_recv().is_err(),
+                "{view:?}: no turn request (cancel) may be sent"
+            );
+        }
+    }
+
+    /// The picker gets the filter text, Esc closes it without denying, and
+    /// once it is closed the pane is back and `y` answers again.
+    #[tokio::test]
+    async fn a_list_picker_over_a_prompt_takes_every_key_and_the_prompt_survives_its_close() {
+        let mut f = fixture_with(&["curl"]).await;
+        let root = f.dir.path().to_path_buf();
+        open_full_screen_view(&mut f.app, FullScreenViewUnderTest::ListPicker, &root);
+
+        press(&mut f.app, KeyCode::Char('y')).await;
+        assert_eq!(
+            f.app.list_picker.as_ref().map(|p| p.query.clone()),
+            Some("y".to_string()),
+            "the `y` belongs to the picker filter"
+        );
+        assert!(f.approvals.is_pending(f.shown_id));
+
+        press(&mut f.app, KeyCode::Esc).await;
+        assert!(f.app.list_picker.is_none(), "Esc closes the picker");
+        assert!(
+            f.approvals.is_pending(f.shown_id),
+            "closing the picker must not deny the prompt"
+        );
+        assert!(
+            f.req_rx.try_recv().is_err(),
+            "closing the picker must not cancel the turn"
+        );
+
+        press(&mut f.app, KeyCode::Char('y')).await;
+        assert_eq!(f.decision().await, Decision::Session);
+    }
+
+    /// Same for the info panel: Esc closes it and leaves the prompt open.
+    #[tokio::test]
+    async fn an_info_panel_over_a_prompt_takes_every_key_and_the_prompt_survives_its_close() {
+        let mut f = fixture_with(&["curl"]).await;
+        let root = f.dir.path().to_path_buf();
+        open_full_screen_view(&mut f.app, FullScreenViewUnderTest::InfoPanel, &root);
+
+        press(&mut f.app, KeyCode::Char('n')).await;
+        assert!(f.app.info_panel.is_some());
+        assert!(f.approvals.is_pending(f.shown_id));
+
+        press(&mut f.app, KeyCode::Esc).await;
+        assert!(f.app.info_panel.is_none(), "Esc closes the panel");
+        assert!(
+            f.approvals.is_pending(f.shown_id),
+            "closing the panel must not deny the prompt"
+        );
+        assert!(f.req_rx.try_recv().is_err());
+
+        press(&mut f.app, KeyCode::Char('n')).await;
+        assert_eq!(f.decision().await, Decision::Deny);
+    }
+
+    /// A `y` or `n` typed into a setup prompt, an API key for instance, is
+    /// text for that prompt.
+    #[tokio::test]
+    async fn letters_typed_into_a_setup_prompt_land_in_the_prompt() {
+        let mut f = fixture_with(&["curl"]).await;
+        let root = f.dir.path().to_path_buf();
+        open_full_screen_view(&mut f.app, FullScreenViewUnderTest::SetupOverlay, &root);
+
+        press(&mut f.app, KeyCode::Char('y')).await;
+        press(&mut f.app, KeyCode::Char('n')).await;
+
+        assert_eq!(
+            f.app.setup_overlay.as_ref().map(|o| o.input().to_string()),
+            Some("yn".to_string())
+        );
+        assert!(f.approvals.is_pending(f.shown_id));
+        assert!(f.req_rx.try_recv().is_err());
+    }
+
+    /// The login gate takes the keys as password characters.
+    #[tokio::test]
+    async fn letters_typed_into_the_login_gate_land_in_the_password_field() {
+        let mut f = fixture_with(&["curl"]).await;
+        let root = f.dir.path().to_path_buf();
+        open_full_screen_view(&mut f.app, FullScreenViewUnderTest::LoginGate, &root);
+
+        press(&mut f.app, KeyCode::Char('y')).await;
+        press(&mut f.app, KeyCode::Char('n')).await;
+
+        assert_eq!(
+            f.app.login_gate.as_ref().map(|g| g.input.clone()),
+            Some("yn".to_string())
+        );
+        assert!(f.approvals.is_pending(f.shown_id));
+    }
+
+    /// A prompt that arrives while a view is open is not answered by the
+    /// next key: the pane is not on screen yet, so the operator has not seen
+    /// it.
+    #[tokio::test]
+    async fn a_prompt_that_arrives_behind_a_view_is_not_answered_by_the_next_key() {
+        let mut f = fixture_with(&["curl"]).await;
+        let root = f.dir.path().to_path_buf();
+        // Retire the first prompt, then open a view and let a new one arrive.
+        for req in f.approvals.list() {
+            let _ = f.approvals.resolve(req.id, Decision::Deny);
+        }
+        f.app.pending_approval = None;
+        for handle in f.handles.drain(..) {
+            handle.await.expect("the blocked call unblocks");
+        }
+        open_full_screen_view(&mut f.app, FullScreenViewUnderTest::ListPicker, &root);
+
+        let id = uuid::Uuid::new_v4();
+        let approvals = f.approvals.clone();
+        let late = tokio::spawn(async move {
+            approvals
+                .request_decision_in_scope(
+                    id,
+                    "wget".to_string(),
+                    "wget https://example.com".to_string(),
+                    "tui",
+                    String::new(),
+                    crate::security::SessionScope::None,
+                )
+                .await
+        });
+        for _ in 0..500 {
+            if f.approvals.is_pending(id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        f.app.drain_events();
+        assert!(
+            f.app.pending_approval.is_some(),
+            "the prompt opens behind the picker"
+        );
+
+        press(&mut f.app, KeyCode::Char('y')).await;
+
+        assert!(
+            f.approvals.is_pending(id),
+            "the first key after the prompt arrived must not answer it"
+        );
+        assert_eq!(
+            f.app.list_picker.as_ref().map(|p| p.query.clone()),
+            Some("y".to_string())
+        );
+        let _ = f.approvals.resolve(id, Decision::Deny);
+        late.await.expect("the late call unblocks");
+    }
+
+    /// Type `command` into the composer and press Enter until a picker
+    /// opens, the way an operator reaches `/model`.
+    async fn open_picker_through_the_composer(app: &mut TuiApp, command: &str) {
+        for c in command.chars() {
+            press(app, KeyCode::Char(c)).await;
+        }
+        for _ in 0..3 {
+            if app.list_picker.is_some() {
+                break;
+            }
+            press(app, KeyCode::Enter).await;
+        }
+        assert!(
+            app.list_picker.is_some(),
+            "`{command}` must open a picker (composer: {:?})",
+            app.context.input_buffer
+        );
+    }
+
+    /// A picker opened over a prompt that was already waiting takes the
+    /// answer keys, as in the other order. `/model` empties the composer
+    /// before it opens the picker, so the composer holds nothing that could
+    /// stop an answer key: only the open picker does.
+    #[tokio::test]
+    async fn a_picker_opened_over_a_waiting_prompt_takes_the_answer_keys() {
+        let mut f = fixture_with(&["curl"]).await;
+        open_picker_through_the_composer(&mut f.app, "/model").await;
+        press(&mut f.app, KeyCode::Char('y')).await;
+        press(&mut f.app, KeyCode::Char('n')).await;
+        press(&mut f.app, KeyCode::F(2)).await;
+
+        assert_eq!(
+            f.app.list_picker.as_ref().map(|p| p.query.clone()),
+            Some("yn".to_string()),
+            "the letters belong to the picker filter"
+        );
+        assert!(f.approvals.is_pending(f.shown_id));
+        assert!(f.req_rx.try_recv().is_err());
+
+        press(&mut f.app, KeyCode::Esc).await;
+        assert!(f.app.list_picker.is_none());
+        assert!(f.approvals.is_pending(f.shown_id));
+        assert_eq!(
+            f.app.context.input_buffer, "",
+            "the composer is empty once the picker is closed"
+        );
+        press(&mut f.app, KeyCode::Char('y')).await;
+        assert_eq!(f.decision().await, Decision::Session);
+    }
+
+    /// The frame `draw_frame` draws for `app`, one string per row.
+    fn frame_rows(app: &mut TuiApp, width: u16, height: u16) -> Vec<String> {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        term.draw(|f| app.draw_frame(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The approval pane is drawn exactly when `approval_pane_visible` says
+    /// so. The key path reads the predicate and the draw path reads the
+    /// view, so a view that replaced the pane without being counted by the
+    /// predicate would let a key answer a prompt the operator cannot see.
+    #[tokio::test]
+    async fn the_approval_pane_is_drawn_exactly_when_the_answer_keys_are_live() {
+        let mut f = fixture_with(&["curl"]).await;
+        let root = f.dir.path().to_path_buf();
+
+        let rows = frame_rows(&mut f.app, 120, 30).join("\n");
+        assert!(f.app.approval_pane_visible());
+        assert!(rows.contains("yes (session)"), "control: pane drawn");
+
+        for view in FULL_SCREEN_VIEWS {
+            let mut f = fixture_with(&["curl"]).await;
+            open_full_screen_view(&mut f.app, view, &root);
+
+            let rows = frame_rows(&mut f.app, 120, 30).join("\n");
+
+            assert_eq!(
+                rows.contains("yes (session)"),
+                f.app.approval_pane_visible(),
+                "{view:?}: the pane and the answer keys must agree"
+            );
+            assert!(
+                !f.app.approval_pane_visible(),
+                "{view:?}: a full-screen view hides the pane"
+            );
+        }
+    }
+
+    /// A view that hides a waiting prompt says so on the last row, and the
+    /// pane that names the keys is not drawn there.
+    #[tokio::test]
+    async fn a_view_over_a_waiting_prompt_says_a_prompt_waits() {
+        for view in FULL_SCREEN_VIEWS {
+            let mut f = fixture_with(&["curl"]).await;
+            let root = f.dir.path().to_path_buf();
+            open_full_screen_view(&mut f.app, view, &root);
+
+            let rows = frame_rows(&mut f.app, 120, 30);
+
+            assert!(
+                rows[29].contains(APPROVAL_WAITING_NOTICE),
+                "{view:?}: the last row must carry the notice: {:?}",
+                rows[29]
+            );
+            assert_eq!(
+                rows.iter()
+                    .filter(|r| r.contains(APPROVAL_WAITING_NOTICE))
+                    .count(),
+                1,
+                "{view:?}: the notice is one line"
+            );
+
+            f.app.pending_approval = None;
+            let rows = frame_rows(&mut f.app, 120, 30).join("\n");
+            assert!(
+                !rows.contains(APPROVAL_WAITING_NOTICE),
+                "{view:?}: no prompt waits, so no notice"
+            );
+        }
+    }
+
+    /// The notice takes a row only when the frame has one to spare, and a
+    /// narrow frame cuts it instead of wrapping.
+    #[tokio::test]
+    async fn the_waiting_notice_fits_small_terminals() {
+        for view in FULL_SCREEN_VIEWS {
+            for (width, height) in [(30, 0), (30, 1), (30, 2), (30, 3), (12, 12)] {
+                let mut f = fixture_with(&["curl"]).await;
+                let root = f.dir.path().to_path_buf();
+                open_full_screen_view(&mut f.app, view, &root);
+
+                let rows = frame_rows(&mut f.app, width, height);
+
+                assert_eq!(rows.len(), usize::from(height));
+                if height == 1 {
+                    assert!(
+                        !rows[0].contains("Approval waiting"),
+                        "{view:?}: one row belongs to the view"
+                    );
+                }
+                if height >= 2 {
+                    let last = rows.last().unwrap();
+                    assert!(
+                        last.trim_start().starts_with("Approval"),
+                        "{view:?} at {width}x{height}: {last:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A command long enough to wrap used to push the chip row out of the
+    /// pane, which left no answer key on screen. The preview is one row that
+    /// ends in an ellipsis, and the chips stay.
+    #[test]
+    fn a_long_command_preview_is_one_row_and_the_chips_stay() {
+        let mut req = pane_request("tui", crate::security::SessionScope::None);
+        req.full_command = format!("curl https://example.com/{}", "a".repeat(175));
+        assert_eq!(req.full_command.chars().count(), 200);
+
+        for width in [80u16, 140] {
+            let rows: Vec<String> = {
+                let buf = approval_pane_buffer(&req, "", width, APPROVAL_PANE_ROWS);
+                (0..APPROVAL_PANE_ROWS)
+                    .map(|y| {
+                        (0..width)
+                            .map(|x| buf[(x, y)].symbol().to_string())
+                            .collect()
+                    })
+                    .collect()
+            };
+
+            let preview = rows[1].trim_matches('│').trim();
+            assert!(
+                preview.starts_with("curl https://example.com/"),
+                "width {width}: the start of the command stays: {preview:?}"
+            );
+            assert!(
+                preview.ends_with('…'),
+                "width {width}: the cut is marked: {preview:?}"
+            );
+            assert!(
+                rows[2].contains("yes (session)") && rows[2].contains("Esc"),
+                "width {width}: the chip row must be on screen: {:?}",
+                rows[2]
+            );
+            assert_eq!(
+                approval_pane_chip_keys(&req, "", width, APPROVAL_PANE_ROWS),
+                ["y", "F2", "n", "Esc"],
+                "width {width}"
+            );
+        }
     }
 }

@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="assets/rantaiclaw-banner.png" alt="RantaiClaw" width="600" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/rantaiclaw-wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo/rantaiclaw-wordmark-light.svg">
+    <img alt="RantaiClaw" src="assets/logo/rantaiclaw-wordmark-light.svg" width="520">
+  </picture>
 </p>
 
 <h3 align="center">Multi-Agent Runtime for Production AI Agents</h3>
@@ -85,10 +89,12 @@ persona, skills, MCP, login, knowledge). Pass `--skip-setup` / `-SkipSetup` (or 
 
 | Method | Command |
 |---|---|
-| Docker | `docker pull ghcr.io/rantai-dev/rantaiclaw:latest` |
+| Docker | `docker pull ghcr.io/rantai-dev/rantaiclaw:latest` (`:latest` is the most recent release; `:edge` is the nightly `main` build) |
 | Cargo | `cargo install --git https://github.com/RantAI-dev/RantAIClaw --locked` |
 | From source | `git clone … && cd RantAIClaw && ./bootstrap.sh --from-source` |
 | Manual | [Pick a release archive](https://github.com/RantAI-dev/RantAIClaw/releases/latest), verify against `SHA256SUMS`, extract, move into `PATH` |
+
+Until the next release is published, `:latest` still names the last image pushed to `main`; the release rule above applies from that release onward.
 
 Every release ships cosign-signed archives plus SBOMs (`rantaiclaw.cdx.json`,
 `rantaiclaw.spdx.json`). `rantaiclaw update` and `rantaiclaw ui install` **refuse**
@@ -405,7 +411,7 @@ leaves open.
 version was yanked the same day and a trojaned `0.3.10` was published declaring a
 dependency on `proc-macro1` — a typosquat of `proc-macro2` that pulls an HTTP client to
 exfiltrate **at compile time**. crates.io versions are immutable, so a yank cannot alter
-`0.3.9`'s bytes; the exact pin stops `cargo update` resolving forward. See `deny.toml`.
+`0.3.9`'s bytes; the exact pin stops `cargo update` resolving forward. See the pin comment in `Cargo.toml` and the `arrayref` entry in `CHANGELOG.md`.
 Do not bump it without independently verifying the crate is clean.
 
 ## Contributing

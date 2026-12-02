@@ -30,7 +30,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use super::client_provider_id::client_provider_id;
 use super::AppState;
+use crate::providers::without_userinfo_and_query;
 
 /// Build the `/api/v1/*` router. Mounted via `.merge()` from the main gateway
 /// router so it shares state, body limit, and timeout middleware.
@@ -140,6 +142,7 @@ fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, 
     }
 }
 
+/// The body every non-2xx answer of this module carries.
 #[derive(Debug, Serialize)]
 struct ErrorBody {
     error: String,
@@ -175,7 +178,11 @@ fn err_500(e: anyhow::Error) -> (StatusCode, Json<ErrorBody>) {
     // handlers already scrub separately, and scrubbing twice is idempotent.
     let full = format!("{e:#}");
     tracing::error!(error = %full, "api_v1 internal error");
-    let detail = crate::providers::sanitize_api_error(&redact_profile_paths(&full));
+    // URL userinfo and query come out before `sanitize_api_error` cuts the text
+    // to its length bound, so a cut cannot leave part of a credential behind.
+    let detail = crate::providers::sanitize_api_error(&crate::logging::redact_urls(
+        &redact_profile_paths(&full),
+    ));
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(ErrorBody {
@@ -215,23 +222,25 @@ pub(crate) fn redact_profile_paths(s: &str) -> String {
 }
 
 fn err_404(msg: impl Into<String>) -> (StatusCode, Json<ErrorBody>) {
+    let msg: String = msg.into();
     (
         StatusCode::NOT_FOUND,
         Json(ErrorBody {
             error: "not_found".into(),
             matches: None,
-            detail: Some(msg.into()),
+            detail: Some(crate::logging::redact_urls(&msg)),
         }),
     )
 }
 
 fn err_400(msg: impl Into<String>) -> (StatusCode, Json<ErrorBody>) {
+    let msg: String = msg.into();
     (
         StatusCode::BAD_REQUEST,
         Json(ErrorBody {
             error: "bad_request".into(),
             matches: None,
-            detail: Some(msg.into()),
+            detail: Some(crate::logging::redact_urls(&msg)),
         }),
     )
 }
@@ -240,6 +249,14 @@ fn err_400(msg: impl Into<String>) -> (StatusCode, Json<ErrorBody>) {
 enum TurnFailure {
     /// The caller's to fix: a 400 carrying the actionable text.
     Client(String),
+    /// The provider has no key configured: a 400 with its own code, naming
+    /// the provider and the setting to fill in. Neither the caller's
+    /// request nor a server fault.
+    ProviderKeyMissing(String),
+    /// The provider rejected the credential it was sent: a 502. The operator
+    /// fixes it outside the gateway, so it is neither the caller's request nor
+    /// a server fault.
+    ProviderAuth(String),
     /// The server's fault: a 500.
     Server(String),
 }
@@ -248,13 +265,11 @@ impl TurnFailure {
     /// The text both chat routes report for this failure.
     fn text(&self) -> &str {
         match self {
-            Self::Client(text) | Self::Server(text) => text,
+            Self::Client(text)
+            | Self::ProviderKeyMissing(text)
+            | Self::ProviderAuth(text)
+            | Self::Server(text) => text,
         }
-    }
-
-    /// Whether the caller must change something before the request can work.
-    fn is_client_fault(&self) -> bool {
-        matches!(self, Self::Client(_))
     }
 }
 
@@ -280,16 +295,19 @@ fn classify_turn_failure(error: &anyhow::Error) -> TurnFailure {
             .downcast_ref::<crate::agent::NoModelConfigured>()
             .is_some()
     }) {
-        return TurnFailure::Client(crate::providers::sanitize_api_error(&format!("{error:#}")));
+        return TurnFailure::Client(crate::providers::sanitize_api_error(
+            &crate::logging::redact_urls(&format!("{error:#}")),
+        ));
     }
     // A provider name the factory does not know follows from the config
-    // alone: the caller has to name a provider that exists.
+    // alone: the caller has to name a provider that exists. The name is
+    // caller text, so URL userinfo and query come out of it first.
     if let Some(config_error) = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<crate::providers::ProviderConfigError>())
     {
         return TurnFailure::Client(crate::providers::scrub_secret_patterns(
-            &config_error.to_string(),
+            &crate::logging::redact_urls(&config_error.to_string()),
         ));
     }
     // A refusal decided before anything was sent: the sentence names what to
@@ -297,42 +315,134 @@ fn classify_turn_failure(error: &anyhow::Error) -> TurnFailure {
     if let Some(refusal) = crate::providers::local_refusal_text(error) {
         return TurnFailure::Client(crate::providers::scrub_secret_patterns(refusal));
     }
-    TurnFailure::Server(crate::providers::sanitize_api_error(&format!("{error:#}")))
+    // The provider has no key configured. The code travels in the text: a
+    // streaming turn has no status line to change, so its error event reads
+    // the same words the sync route puts in `detail`.
+    if let Some(missing) = crate::providers::provider_key_missing::provider_key_missing(error) {
+        return TurnFailure::ProviderKeyMissing(crate::providers::scrub_secret_patterns(
+            &missing.to_string(),
+        ));
+    }
+    // The provider answered 401 or 403 to the credential it was sent. The
+    // sentence names the provider and the status and nothing the provider
+    // wrote, because the upstream body can echo the credential back.
+    if let Some(sentence) = crate::providers::provider_auth_failure_sentence(error) {
+        return TurnFailure::ProviderAuth(crate::providers::scrub_secret_patterns(&sentence));
+    }
+    // URL userinfo and query come out before the length bound cuts the text,
+    // so a cut cannot leave part of a credential behind.
+    TurnFailure::Server(crate::providers::sanitize_api_error(
+        &crate::logging::redact_urls(&format!("{error:#}")),
+    ))
+}
+
+/// `502` for a provider that rejected the credential it was sent.
+///
+/// A bad gateway, not a 500: the gateway worked and the upstream refused it. The
+/// code is its own, so the console can tell the operator to fix the key.
+fn err_provider_auth_failed(msg: impl Into<String>) -> (StatusCode, Json<ErrorBody>) {
+    let msg: String = msg.into();
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(ErrorBody {
+            error: crate::providers::PROVIDER_AUTH_FAILED.into(),
+            matches: None,
+            detail: Some(crate::logging::redact_urls(&msg)),
+        }),
+    )
+}
+
+/// The provider-auth failure as the plain JSON value the gateway's other
+/// routes answer with.
+///
+/// The same [`ErrorBody`] the api_v1 routes answer, converted once, so a
+/// client reads one error shape on every route. The conversion cannot fail —
+/// the body holds strings and a list of strings — so the fallback is only a
+/// safety net that keeps a handler from panicking.
+pub(crate) fn provider_auth_failed_value(
+    msg: impl Into<String>,
+) -> (StatusCode, serde_json::Value) {
+    let (status, Json(body)) = err_provider_auth_failed(msg);
+    let value = serde_json::to_value(&body)
+        .unwrap_or_else(|_| serde_json::json!({"error": crate::providers::PROVIDER_AUTH_FAILED}));
+    (status, value)
+}
+
+/// `400` for a provider that has no key configured.
+///
+/// The operator filed the configuration, so the answer names the provider
+/// and the setting to fill in; there is no key and no upstream body to leak.
+/// The code is its own, so the console reads the detail as an action, not
+/// an outage or a rejected key.
+fn err_provider_key_missing(msg: impl Into<String>) -> (StatusCode, Json<ErrorBody>) {
+    let msg: String = msg.into();
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ErrorBody {
+            error: crate::providers::PROVIDER_KEY_MISSING.into(),
+            matches: None,
+            detail: Some(crate::logging::redact_urls(&msg)),
+        }),
+    )
+}
+
+/// The missing-key failure as the plain JSON value the gateway's other
+/// routes answer with.
+///
+/// The same conversion as [`provider_auth_failed_value`], once, so a client
+/// reads one error shape on every route.
+pub(crate) fn provider_key_missing_value(
+    msg: impl Into<String>,
+) -> (StatusCode, serde_json::Value) {
+    let (status, Json(body)) = err_provider_key_missing(msg);
+    let value = serde_json::to_value(&body)
+        .unwrap_or_else(|_| serde_json::json!({"error": crate::providers::PROVIDER_KEY_MISSING}));
+    (status, value)
 }
 
 /// Map an agent build/run failure to a response. A failure the caller has to
 /// fix — a missing model, a provider name that does not exist, a refusal the
-/// provider decided locally — is a 400 with the actionable text; everything
-/// else is a 500. Both paths scrub any secret-looking token.
+/// provider decided locally — is a 400 with the actionable text. A provider
+/// that rejected the credential is a 502. Everything else is a 500. Every path
+/// scrubs any secret-looking token.
 fn map_agent_error(e: anyhow::Error) -> (StatusCode, Json<ErrorBody>) {
-    let failure = classify_turn_failure(&e);
-    if failure.is_client_fault() {
-        return err_400(failure.text());
+    match classify_turn_failure(&e) {
+        TurnFailure::Client(text) => err_400(text),
+        TurnFailure::ProviderKeyMissing(text) => {
+            tracing::warn!(detail = %text, "chat turn failed: provider has no key configured");
+            err_provider_key_missing(text)
+        }
+        TurnFailure::ProviderAuth(text) => {
+            tracing::warn!(detail = %text, "chat turn failed: provider rejected the credential");
+            err_provider_auth_failed(text)
+        }
+        TurnFailure::Server(text) => err_500(anyhow::anyhow!("{text}")),
     }
-    err_500(anyhow::anyhow!("{}", failure.text()))
 }
 
 /// The caller may see this resource but not act on it. Used by the skill
 /// content routes for a skill someone else manages: 404 would be a lie, since
 /// the same caller can list and read its metadata.
 fn err_403(msg: impl Into<String>) -> (StatusCode, Json<ErrorBody>) {
+    let msg: String = msg.into();
     (
         StatusCode::FORBIDDEN,
         Json(ErrorBody {
             error: "forbidden".into(),
             matches: None,
-            detail: Some(msg.into()),
+            detail: Some(crate::logging::redact_urls(&msg)),
         }),
     )
 }
 
 fn err_409(msg: impl Into<String>) -> (StatusCode, Json<ErrorBody>) {
+    let msg: String = msg.into();
     (
         StatusCode::CONFLICT,
         Json(ErrorBody {
             error: "conflict".into(),
             matches: None,
-            detail: Some(msg.into()),
+            detail: Some(crate::logging::redact_urls(&msg)),
         }),
     )
 }
@@ -459,12 +569,18 @@ async fn status(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
     check_auth(&state, &headers)?;
     let cfg = state.config.lock();
-    Ok(Json(serde_json::json!({
+    // The provider id is shown without its userinfo and query: a `custom:` id
+    // can carry a password or a key in either part.
+    let mut response = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         // Mirror the `build` field from `/api/v1/version` so a consumer that
         // only calls `/status` still has enough to detect a binary drift.
         "build": option_env!("RANTAICLAW_BUILD_ID").unwrap_or("unknown"),
-        "provider": cfg.default_provider.clone().unwrap_or_default(),
+        "provider": cfg
+            .default_provider
+            .as_deref()
+            .map(without_userinfo_and_query)
+            .unwrap_or_default(),
         "model": cfg.default_model.clone().unwrap_or_default(),
         "memory_backend": cfg.memory.backend,
         "autonomy": format!("{:?}", cfg.autonomy.level),
@@ -486,7 +602,9 @@ async fn status(
         "workspace_dir": cfg.workspace_dir.display().to_string(),
         "paired": state.pairing.is_paired(),
         "runtime": crate::health::snapshot_json(),
-    })))
+    });
+    redact_response_strings(&mut response);
+    Ok(Json(response))
 }
 
 async fn doctor(
@@ -519,9 +637,28 @@ async fn doctor(
     // `skipped` names the live checks (provider.ping, channels.auth,
     // mcp.startup) that brief mode does not run, so the console can say so
     // instead of implying an all-green gateway.
-    Ok(Json(
-        serde_json::json!({ "results": summary, "skipped": run.skipped }),
-    ))
+    let mut response = serde_json::json!({ "results": summary, "skipped": run.skipped });
+    redact_response_strings(&mut response);
+    Ok(Json(response))
+}
+
+/// Redacts the userinfo and query of every URL in the string values of a
+/// response, in place. Object keys, numbers and booleans stay as they are.
+///
+/// The check messages print the provider ids and endpoints the operator
+/// configured, and those can carry a password or a key. Scrubbing the response
+/// here covers every message without touching each check.
+fn redact_response_strings(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => {
+            *text = crate::logging::redact_urls(text.as_str());
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact_response_strings),
+        serde_json::Value::Object(fields) => {
+            fields.values_mut().for_each(redact_response_strings);
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -725,10 +862,11 @@ async fn agent_chat_sync(
 
     let config = chat_config_from_body(&state, &body)?;
 
-    let provider = config
-        .default_provider
-        .clone()
-        .unwrap_or_else(|| "openrouter".to_string());
+    // The answer names the provider for the client to send back on the next
+    // turn. Show the form /status uses, never the configured id's userinfo or
+    // query; the resolver maps this form back when the client sends it.
+    let provider =
+        without_userinfo_and_query(config.default_provider.as_deref().unwrap_or("openrouter"));
     let model = config
         .default_model
         .clone()
@@ -1448,7 +1586,10 @@ fn chat_config_from_body(
 ) -> Result<crate::config::Config, (StatusCode, Json<ErrorBody>)> {
     let mut config = state.config.lock().clone();
     let original_default_provider = config.default_provider.clone();
-    if let Some(p) = body.provider.clone() {
+    if let Some(sent) = body.provider.clone() {
+        // A client may send the redacted form `/status` shows. Resolve it to the
+        // configured id before the guard, the key rule and the switch below.
+        let p = client_provider_id(&config, &sent).map_err(err_400)?;
         // The provider id arrives in the request body, so it is caller-chosen:
         // a `custom:` / `anthropic-custom:` id the operator has not configured
         // is refused before any agent is built or any request is made.
@@ -2512,9 +2653,20 @@ async fn memory_create(
             ),
         )
         .await
-        .map_err(|e| match e.downcast_ref::<crate::memory::KeyInUse>() {
-            Some(in_use) => err_409(in_use.to_string()),
-            None => err_500(e),
+        .map_err(|e| {
+            // A provider that rejected the credential is a 502, not a 500:
+            // the gateway worked and the upstream refused the key. The
+            // sentence names the provider and the status, never the upstream
+            // body — the body can echo the credential back.
+            if let Some(sentence) = crate::providers::provider_auth_failure_sentence(&e) {
+                let text = crate::providers::scrub_secret_patterns(&sentence);
+                tracing::warn!(detail = %text, "memory write failed: the provider rejected the credential");
+                return err_provider_auth_failed(text);
+            }
+            match e.downcast_ref::<crate::memory::KeyInUse>() {
+                Some(in_use) => err_409(in_use.to_string()),
+                None => err_500(e),
+            }
         })?;
     refresh_memory_projection(&state);
 
@@ -2811,6 +2963,23 @@ async fn memory_list(
 // personality
 // ────────────────────────────────────────────────────────────────────────────
 
+/// The `always_on_kbs` ids a persona read answers. When the KB is compiled in,
+/// ids whose group no longer exists are answered out so a console loading the
+/// persona cannot send them as `groups` on every chat search (the KB door
+/// check would 404 the whole request). Without the `kb` feature there is no
+/// group store to consult, so the stored ids are answered unchanged.
+async fn answered_always_on_kbs(state: &AppState, candidates: &[String]) -> Vec<String> {
+    #[cfg(feature = "kb")]
+    {
+        crate::kb::axi::api::filter_existing_group_ids(state, candidates).await
+    }
+    #[cfg(not(feature = "kb"))]
+    {
+        let _ = state;
+        candidates.to_vec()
+    }
+}
+
 async fn personality_get(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2826,7 +2995,12 @@ async fn personality_get(
             "role": p.role,
             "tone": p.tone,
             "avoid": p.avoid,
-            "always_on_kbs": p.always_on_kbs,
+            // Ids whose group no longer exists are answered out (not dropped
+            // from the file): a client that loads the persona — the console —
+            // would send them as `groups` on every chat search, and the KB
+            // door check would 404 the whole request. The file itself is only
+            // rewritten by a persona save or the next group delete.
+            "always_on_kbs": answered_always_on_kbs(&state, &p.always_on_kbs).await,
         }))),
         None => Ok(Json(serde_json::json!({
             "profile": profile.name,
@@ -3043,7 +3217,13 @@ async fn provider_models(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
     check_auth(&state, &headers)?;
-    let workspace_dir = state.config.lock().workspace_dir.clone();
+    // The id may be the redacted form `/status` shows. Resolve it before the
+    // cache key is computed, so the catalog is read under the configured id.
+    let (workspace_dir, id) = {
+        let config = state.config.lock();
+        let id = client_provider_id(&config, &id).map_err(err_400)?;
+        (config.workspace_dir.clone(), id)
+    };
     let cat = crate::onboard::wizard::provider_model_catalog(&workspace_dir, &id);
     let count = cat.models.len();
     Ok(Json(serde_json::json!({
@@ -3069,6 +3249,9 @@ async fn provider_models_refresh(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
     check_auth(&state, &headers)?;
     let config = state.config.lock().clone();
+    // The id may be the redacted form `/status` shows. Resolve it first, so the
+    // guard and the refresh below both see the configured id.
+    let id = client_provider_id(&config, &id).map_err(err_400)?;
     // The id arrives on the URL path, so it is caller-chosen. A `custom:` /
     // `anthropic-custom:` id the operator has not configured must be refused
     // with 400 here — `run_models_refresh` would otherwise send the stored
@@ -3106,8 +3289,11 @@ async fn provider_models_refresh(
         "age_secs": cat.age_secs,
         "count": count,
         "refreshed": refresh_err.is_none(),
-        "detail": refresh_err
-            .map(|e| crate::providers::scrub_secret_patterns(&format!("{e:#}"))),
+        // The chain can carry the caller's `custom:` id with its userinfo and
+        // query, so the URLs in it are redacted as well as the token patterns.
+        "detail": refresh_err.map(|e| {
+            crate::logging::redact_urls(&crate::providers::scrub_secret_patterns(&format!("{e:#}")))
+        }),
     })))
 }
 
@@ -3930,6 +4116,305 @@ mod tests {
         mock.assert();
     }
 
+    /// `GET .../models` takes the id `/status` shows, which keeps the host's
+    /// case. The cache key lowercases the host, so only the configured id finds
+    /// the cache that the refresh wrote.
+    #[tokio::test]
+    async fn provider_models_reads_the_cache_of_a_configured_id_named_by_its_status_form() {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let configured = "custom:http://user:secret@LOCALHOST:9/v1?key=abc";
+        let state = test_state();
+        {
+            let mut config = state.config.lock();
+            config.workspace_dir = workspace.path().to_path_buf();
+            config.default_provider = Some(configured.to_string());
+        }
+        let state_dir = workspace.path().join("state");
+        std::fs::create_dir_all(&state_dir).expect("state dir");
+        let cache = serde_json::json!({
+            "entries": [{
+                "provider": "custom:http://localhost:9/v1",
+                "fetched_at_unix": 0,
+                "models": ["model-a"],
+            }]
+        });
+        std::fs::write(state_dir.join("models_cache.json"), cache.to_string())
+            .expect("write cache");
+
+        // What `/status` shows for the configured id.
+        let shown = "custom:http://LOCALHOST:9/v1";
+        let Ok(Json(response)) =
+            provider_models(State(state), HeaderMap::new(), Path(shown.to_string())).await
+        else {
+            panic!("a configured id named by its status form must answer");
+        };
+        assert_eq!(response["source"], "cache", "response: {response}");
+        assert_eq!(
+            response["models"],
+            serde_json::json!(["model-a"]),
+            "response: {response}"
+        );
+        assert_eq!(
+            response["provider"], "custom:http://localhost:9/v1",
+            "response: {response}"
+        );
+        let text = response.to_string();
+        assert!(
+            !text.contains("secret") && !text.contains("key=abc"),
+            "response echoed a secret: {text}"
+        );
+    }
+
+    /// `POST .../models/refresh` with the `/status` form of a configured endpoint
+    /// refreshes that endpoint, sending the credential the operator stored for it.
+    #[tokio::test]
+    async fn provider_models_refresh_fetches_a_configured_id_named_by_its_status_form() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let _proxy = loopback_no_proxy();
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", mockito::Matcher::Any)
+            // reqwest sends the URL's userinfo as a Basic header ahead of the
+            // Bearer key, so the match looks at every Authorization value.
+            .match_request(|req| {
+                req.header("authorization")
+                    .iter()
+                    .any(|value| value.to_str().ok() == Some("Bearer key-for-test-0000"))
+            })
+            .with_status(200)
+            .with_body(r#"{"data":[{"id":"model-a"}]}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let base = format!("{}/v1", server.url());
+        let configured = format!(
+            "custom:{}?key=abc",
+            base.replacen("http://", "http://user:secret@", 1)
+        );
+        let shown = format!("custom:{base}");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let state = test_state();
+        {
+            let mut config = state.config.lock();
+            config.workspace_dir = workspace.path().to_path_buf();
+            config.default_provider = Some(configured.clone());
+            config
+                .provider_api_keys
+                .insert(configured, "key-for-test-0000".into());
+        }
+
+        let Ok(Json(response)) =
+            provider_models_refresh(State(state), HeaderMap::new(), Path(shown.clone())).await
+        else {
+            panic!("a configured id named by its status form must refresh");
+        };
+        assert_eq!(response["refreshed"], true, "response: {response}");
+        assert_eq!(response["provider"], shown, "response: {response}");
+        mock.assert();
+    }
+
+    /// `POST /agent/chat` with the `/status` form of the configured endpoint
+    /// answers through that endpoint, sending the credential the operator stored.
+    /// The answer names the provider without its userinfo or query, and a client
+    /// that copies that name back still reaches the same endpoint.
+    #[tokio::test]
+    async fn agent_chat_sync_answers_through_a_configured_id_named_by_its_status_form() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let _proxy = loopback_no_proxy();
+        let home = tempfile::tempdir().expect("temp home");
+        let _restore = HomeGuard::set(home.path());
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", mockito::Matcher::Any)
+            .match_request(|req| {
+                req.header("authorization")
+                    .iter()
+                    .any(|value| value.to_str().ok() == Some("Bearer key-for-test-0000"))
+            })
+            .with_status(200)
+            .with_body(
+                r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}]}"#,
+            )
+            .expect(2)
+            .create_async()
+            .await;
+        let base = format!("{}/v1", server.url());
+        let configured = format!(
+            "custom:{}?key=abc",
+            base.replacen("http://", "http://user:secret@", 1)
+        );
+        let shown = format!("custom:{base}");
+        let state = test_state();
+        {
+            let mut config = state.config.lock();
+            config.default_provider = Some(configured.clone());
+            config
+                .provider_api_keys
+                .insert(configured, "key-for-test-0000".into());
+        }
+
+        let Ok(Json(reply)) = agent_chat_sync(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(ChatRequestBody {
+                message: "ping".into(),
+                model: None,
+                provider: Some(shown.clone()),
+                temperature: None,
+                session_id: None,
+                context: None,
+                render_mode: None,
+            }),
+        )
+        .await
+        else {
+            panic!("a configured id named by its status form must answer");
+        };
+        assert_eq!(reply.text, "pong");
+        assert_eq!(
+            reply.provider, shown,
+            "the answer must name the provider as /status shows it"
+        );
+        assert!(
+            !reply.provider.contains("secret") && !reply.provider.contains("key=abc"),
+            "the answer echoed provider userinfo or query: {}",
+            reply.provider
+        );
+        assert_eq!(
+            without_userinfo_and_query("openrouter"),
+            "openrouter",
+            "control: a plain provider id stays unchanged"
+        );
+
+        // A client that copies the redacted value from the answer back into a
+        // second turn still reaches the same endpoint with its stored credential.
+        let Ok(Json(second)) = agent_chat_sync(
+            State(state),
+            HeaderMap::new(),
+            Json(ChatRequestBody {
+                message: "ping".into(),
+                model: None,
+                provider: Some(reply.provider),
+                temperature: None,
+                session_id: None,
+                context: None,
+                render_mode: None,
+            }),
+        )
+        .await
+        else {
+            panic!("a redacted id copied from the answer must still answer");
+        };
+        assert_eq!(second.text, "pong");
+        assert_eq!(second.provider, shown);
+        mock.assert();
+    }
+
+    /// Two configured ids that redact to one `/status` form cannot be told apart.
+    /// The refresh refuses that form with a fixed detail and sends no request.
+    #[tokio::test]
+    async fn provider_models_refresh_refuses_a_status_form_that_names_two_configured_providers() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let _proxy = loopback_no_proxy();
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(200)
+            .with_body(r#"{"data":[{"id":"model-a"}]}"#)
+            .expect(0)
+            .create_async()
+            .await;
+        let base = format!("{}/v1", server.url());
+        let first = format!(
+            "custom:{}?key=abc",
+            base.replacen("http://", "http://first-user:first-secret@", 1)
+        );
+        let second = format!(
+            "custom:{}?key=abc",
+            base.replacen("http://", "http://second-user:second-secret@", 1)
+        );
+        let state = test_state();
+        {
+            let mut config = state.config.lock();
+            config.default_provider = Some(first);
+            config
+                .model_routes
+                .push(crate::config::schema::ModelRouteConfig {
+                    hint: "fast".into(),
+                    provider: second,
+                    model: "m".into(),
+                    api_key: None,
+                });
+        }
+
+        let Err((status, Json(body))) = provider_models_refresh(
+            State(state),
+            HeaderMap::new(),
+            Path(format!("custom:{base}")),
+        )
+        .await
+        else {
+            panic!("an ambiguous status form must be refused");
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let detail = body.detail.expect("refusal detail");
+        assert!(
+            detail.contains("more than one configured provider"),
+            "detail: {detail}"
+        );
+        assert!(
+            !detail.contains("secret") && !detail.contains("key=abc") && !detail.contains("user"),
+            "detail echoed a secret: {detail}"
+        );
+        mock.assert();
+    }
+
+    /// The same ambiguity on the model list: a 400 with the fixed detail,
+    /// not a catalog read under one of the two ids.
+    #[tokio::test]
+    async fn provider_models_refuses_a_status_form_that_names_two_configured_providers() {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let state = test_state();
+        {
+            let mut config = state.config.lock();
+            config.workspace_dir = workspace.path().to_path_buf();
+            config.default_provider =
+                Some("custom:http://first-user:first-secret@127.0.0.1:9/v1?key=abc".into());
+            config
+                .model_routes
+                .push(crate::config::schema::ModelRouteConfig {
+                    hint: "fast".into(),
+                    provider: "custom:http://second-user:second-secret@127.0.0.1:9/v1?key=abc"
+                        .into(),
+                    model: "m".into(),
+                    api_key: None,
+                });
+        }
+
+        let Err((status, Json(body))) = provider_models(
+            State(state),
+            HeaderMap::new(),
+            Path("custom:http://127.0.0.1:9/v1".to_string()),
+        )
+        .await
+        else {
+            panic!("an ambiguous status form must be refused");
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let detail = body.detail.expect("refusal detail");
+        assert!(
+            detail.contains("more than one configured provider"),
+            "detail: {detail}"
+        );
+        assert!(
+            !detail.contains("secret") && !detail.contains("key=abc") && !detail.contains("user"),
+            "detail echoed a secret: {detail}"
+        );
+    }
+
     /// `detail` is shown in the console, which hides `api_url` secrets
     /// everywhere else, so a refresh failure must not print the request URL.
     #[tokio::test]
@@ -3962,6 +4447,127 @@ mod tests {
         let detail = body["detail"].as_str().expect("detail text");
         assert!(detail.contains("401"), "detail: {detail}");
         assert!(!detail.contains("MARKER_VALUE"), "detail: {detail}");
+    }
+
+    /// A port nothing listens on: bind, note the port, release it.
+    fn closed_loopback_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind a loopback port")
+            .local_addr()
+            .expect("local address")
+            .port()
+    }
+
+    /// In-memory `tracing` sink for the refresh tests.
+    #[derive(Clone, Default)]
+    struct RefreshLogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl RefreshLogBuffer {
+        fn contents(&self) -> String {
+            String::from_utf8(self.0.lock().expect("buffer lock").clone()).expect("utf-8 log")
+        }
+    }
+
+    impl std::io::Write for RefreshLogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("buffer lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for RefreshLogBuffer {
+        type Writer = Self;
+
+        fn make_writer(&self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// A configured `custom:` endpoint whose host is down fails its refresh.
+    /// The warning log and the response detail may name the endpoint, but
+    /// never its userinfo or its query string.
+    #[tokio::test]
+    async fn provider_models_refresh_log_and_detail_drop_the_id_userinfo_and_query() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let _no_proxy = loopback_no_proxy();
+        let provider_id = format!(
+            "custom:http://user:secret@127.0.0.1:{}/v1?key=abc",
+            closed_loopback_port()
+        );
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let state = test_state();
+        {
+            let mut config = state.config.lock();
+            config.workspace_dir = workspace.path().to_path_buf();
+            config
+                .provider_api_keys
+                .insert(provider_id.clone(), "stored-key-for-test-0000".into());
+        }
+        let logs = RefreshLogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(crate::logging::RedactingMakeWriter::new(logs.clone()))
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
+        let _default = tracing::subscriber::set_default(subscriber);
+
+        let Json(body) = provider_models_refresh(State(state), HeaderMap::new(), Path(provider_id))
+            .await
+            .expect("a failed refresh is still a 200");
+
+        assert_eq!(body["refreshed"], false, "body: {body}");
+        let log = logs.contents();
+        assert!(
+            log.contains("model refresh failed"),
+            "the warning reached the captured log: {log}"
+        );
+        let detail = body["detail"].as_str().expect("detail text");
+        for (surface, text) in [
+            ("log", log.as_str()),
+            ("detail", detail),
+            ("body", &body.to_string()),
+        ] {
+            assert!(!text.contains("secret"), "{surface} names userinfo: {text}");
+            assert!(
+                !text.contains("key=abc"),
+                "{surface} names the query: {text}"
+            );
+        }
+    }
+
+    /// Control for the test above: a plain id is logged as it is, so the scrub
+    /// removes only what is secret. `gemini` refuses before any request when no
+    /// key is set, which keeps the test off the network.
+    #[tokio::test]
+    async fn provider_models_refresh_log_names_a_plain_provider_id() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let state = test_state();
+        state.config.lock().workspace_dir = workspace.path().to_path_buf();
+        let logs = RefreshLogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(crate::logging::RedactingMakeWriter::new(logs.clone()))
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
+        let _default = tracing::subscriber::set_default(subscriber);
+
+        let Json(body) =
+            provider_models_refresh(State(state), HeaderMap::new(), Path("gemini".to_string()))
+                .await
+                .expect("a failed refresh is still a 200");
+
+        assert_eq!(body["refreshed"], false, "body: {body}");
+        let log = logs.contents();
+        assert!(log.contains("provider=gemini"), "log: {log}");
     }
 
     #[tokio::test]
@@ -4696,6 +5302,73 @@ mod tests {
         assert_eq!(resp.0["timezone"], "");
     }
 
+    /// An id whose group was deleted — before the delete door cleaned the
+    /// persona, or whose cleanup failed — must not ride back on
+    /// GET /api/v1/personality: the console sends the answered list as
+    /// `groups` on every chat search, and the KB door check would 404 the
+    /// whole request, losing all KB context. The read answers the filtered
+    /// list WITHOUT rewriting persona.toml; the next persona save or group
+    /// delete cleans the file.
+    #[cfg(feature = "kb")]
+    #[tokio::test]
+    async fn personality_get_answers_always_on_kbs_without_deleted_group_ids() {
+        use crate::kb::store::sqlite::SqliteStore;
+        use crate::kb::store::KbStore;
+        use crate::test_env::EnvGuard;
+
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("temp home");
+        let _restore = HomeGuard::set(tmp.path());
+        let _db_path = EnvGuard::set("KB_DB_PATH", tmp.path().join("kb.db"));
+        let _dim = EnvGuard::set("KB_EMBEDDING_DIM", "4");
+        let _key = EnvGuard::set("KB_EMBEDDING_API_KEY", "rantaiclaw_test_embedding_key");
+        let _openrouter = EnvGuard::unset("OPENROUTER_API_KEY");
+        let _profile = EnvGuard::unset("RANTAICLAW_PROFILE");
+
+        // One live group and one stale id — the state a pre-fix delete, or an
+        // older persona, leaves behind.
+        let live = {
+            let store = SqliteStore::open(&tmp.path().join("kb.db"), 4)
+                .await
+                .expect("open store");
+            store
+                .create_group("Live Group", None, None)
+                .await
+                .expect("create group")
+                .id
+        };
+        let stale = "rantaiclaw_group_deleted_before_the_fix".to_string();
+
+        let profile = crate::profile::ProfileManager::active().expect("active profile");
+        let mut persona = crate::persona::PersonaToml::default_for("RantaiClaw", "UTC");
+        persona.always_on_kbs = vec![live.clone(), stale.clone()];
+        crate::persona::write_persona_toml(&profile, &persona).expect("write persona");
+
+        let state = test_state();
+        state.config.lock().knowledge.enabled = true;
+
+        let resp = personality_get(State(state), HeaderMap::new())
+            .await
+            .expect("personality get ok");
+        assert_eq!(
+            resp.0["always_on_kbs"],
+            serde_json::json!([live]),
+            "the deleted id must not be answered: {}",
+            resp.0
+        );
+
+        // A read never rewrites persona.toml: the file still holds the stale
+        // id until the next persona save or group delete cleans it.
+        let on_disk = crate::persona::read_persona_toml(&profile)
+            .expect("read persona")
+            .expect("persona file exists");
+        assert_eq!(
+            on_disk.always_on_kbs,
+            vec![live, stale],
+            "the filtered answer must not rewrite the file"
+        );
+    }
+
     #[tokio::test]
     async fn personality_set_can_set_name_and_timezone() {
         let _env = crate::test_env::ENV_LOCK.lock().await;
@@ -5211,7 +5884,7 @@ mod tests {
         let response = Box::pin(crate::gateway::config_api::set_autonomy(
             axum::extract::State(state.clone()),
             HeaderMap::new(),
-            axum::Json(body),
+            crate::gateway::config_api::StrictJson(body),
         ))
         .await
         .expect("the autonomy write must succeed");
@@ -6158,6 +6831,139 @@ mod tests {
         assert_eq!(
             json["autonomy_preset"], "strict",
             "the marker decides, not the config"
+        );
+    }
+
+    /// A provider id with userinfo and a query, as an operator may have typed it.
+    const CREDENTIALED_PROVIDER_ID: &str = "custom:http://user:secret@host/v1?key=abc";
+
+    #[tokio::test]
+    async fn status_shows_the_provider_id_without_userinfo_or_query() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("temp home");
+        let _restore = HomeGuard::set(tmp.path());
+        let _profile_name = crate::test_env::EnvGuard::unset("RANTAICLAW_PROFILE");
+        let state = test_state();
+        state.config.lock().default_provider = Some(CREDENTIALED_PROVIDER_ID.to_string());
+
+        let response = status(State(state), HeaderMap::new())
+            .await
+            .expect("status ok")
+            .into_response();
+        let text = response_text(response).await;
+        let json: serde_json::Value = serde_json::from_str(&text).expect("json body");
+        assert_eq!(
+            json["provider"], "custom:http://host/v1",
+            "response: {text}"
+        );
+        assert!(
+            !text.contains("secret") && !text.contains("key=abc"),
+            "status echoed a credential: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_names_the_provider_without_userinfo_or_query() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("temp home");
+        let _restore = HomeGuard::set(tmp.path());
+        let _profile_name = crate::test_env::EnvGuard::unset("RANTAICLAW_PROFILE");
+        let _credentials = crate::test_env::CredentialEnvScrub::new();
+        let state = test_state();
+        state.config.lock().default_provider = Some(CREDENTIALED_PROVIDER_ID.to_string());
+
+        let response = doctor(State(state), HeaderMap::new())
+            .await
+            .expect("doctor ok")
+            .into_response();
+        let text = response_text(response).await;
+        // The credential check prints the provider id, so the redacted form
+        // must appear. Without it, the test would pass on a check that never
+        // printed the id.
+        assert!(
+            text.contains("custom:http://host/v1"),
+            "a check should name the redacted provider: {text}"
+        );
+        assert!(
+            !text.contains("secret") && !text.contains("key=abc"),
+            "doctor echoed a credential: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_and_doctor_keep_a_plain_provider_id_and_their_keys() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("temp home");
+        let _restore = HomeGuard::set(tmp.path());
+        let _profile_name = crate::test_env::EnvGuard::unset("RANTAICLAW_PROFILE");
+        let _credentials = crate::test_env::CredentialEnvScrub::new();
+        let state = test_state();
+        state.config.lock().default_provider = Some("openrouter".to_string());
+
+        let response = status(State(state.clone()), HeaderMap::new())
+            .await
+            .expect("status ok")
+            .into_response();
+        let json: serde_json::Value =
+            serde_json::from_str(&response_text(response).await).expect("json body");
+        assert_eq!(json["provider"], "openrouter");
+        for key in ["version", "build", "model", "autonomy", "runtime", "paired"] {
+            assert!(json.get(key).is_some(), "status lost `{key}`: {json}");
+        }
+
+        let response = doctor(State(state), HeaderMap::new())
+            .await
+            .expect("doctor ok")
+            .into_response();
+        let json: serde_json::Value =
+            serde_json::from_str(&response_text(response).await).expect("json body");
+        assert!(json["skipped"].is_array(), "doctor lost `skipped`: {json}");
+        let results = json["results"].as_array().expect("results array");
+        let names: Vec<&str> = results
+            .iter()
+            .map(|result| result["name"].as_str().expect("check name"))
+            .collect();
+        assert!(
+            names.contains(&"config.provider_key"),
+            "doctor lost the provider key check: {names:?}"
+        );
+        for result in results {
+            for key in [
+                "name",
+                "category",
+                "severity",
+                "message",
+                "hint",
+                "duration_ms",
+            ] {
+                assert!(result.get(key).is_some(), "check lost `{key}`: {result}");
+            }
+        }
+    }
+
+    #[test]
+    fn redact_response_strings_scrubs_urls_in_every_string_and_keeps_the_rest() {
+        let mut value = serde_json::json!({
+            "message": "credential for custom:http://user:secret@host/v1?key=abc is refused",
+            "items": ["see https://u:p@example.com/a?token=t", 7, true, null],
+            "nested": {"https://keep.example/?q=1": {"url": "custom:http://u:p@h/x"}},
+            "count": 3,
+        });
+
+        redact_response_strings(&mut value);
+
+        assert_eq!(
+            value["message"],
+            "credential for custom:http://host/v1 is refused"
+        );
+        assert_eq!(value["items"][0], "see https://example.com/a");
+        assert_eq!(value["items"][1], 7);
+        assert_eq!(value["items"][2], true);
+        assert!(value["items"][3].is_null());
+        assert_eq!(value["count"], 3);
+        assert_eq!(
+            value["nested"]["https://keep.example/?q=1"]["url"],
+            "custom:http://h/x"
         );
     }
 
@@ -9743,6 +10549,132 @@ mod tests {
         assert_eq!(row["ended_at"], serde_json::Value::Null);
     }
 
+    /// What a provider that rejects the credential writes back: the key it was
+    /// sent, echoed in its own words. None of this may reach the caller.
+    const UPSTREAM_REJECTION: &str =
+        r#"{"error":{"message":"Incorrect API key provided: sk-upstream-echoed-secret-9876"}}"#;
+
+    /// Text no chat answer may carry: the key the operator stored and the words
+    /// the provider wrote around its own copy of it.
+    fn assert_no_credential_material(text: &str) {
+        for forbidden in [
+            "key-for-test-0000",
+            "sk-upstream-echoed-secret-9876",
+            "Incorrect API key provided",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "the answer must not carry `{forbidden}`: {text}"
+            );
+        }
+    }
+
+    /// A provider that answers every request with `status`, and the id the
+    /// gateway knows it by. The operator has stored a key for it, as a console
+    /// that can chat has.
+    async fn rejecting_provider(
+        status: usize,
+    ) -> (mockito::ServerGuard, mockito::Mock, String, AppState) {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", mockito::Matcher::Any)
+            .with_status(status)
+            .with_body(UPSTREAM_REJECTION)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        let provider = format!("custom:{}", server.url());
+        let state = scripted_state();
+        state
+            .config
+            .lock()
+            .provider_api_keys
+            .insert(provider.clone(), "key-for-test-0000".to_string());
+        (server, mock, provider, state)
+    }
+
+    /// A provider that rejects the credential is an upstream failure the
+    /// operator fixes outside the gateway, not an internal fault: a 502 with its
+    /// own code that names the provider and the status the provider answered.
+    #[tokio::test]
+    async fn chat_names_a_provider_that_rejected_the_credential() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let _proxy = loopback_no_proxy();
+        let tmp = tempfile::tempdir().expect("temp home");
+        let _restore = HomeGuard::set(tmp.path());
+
+        for status in [401usize, 403] {
+            let (_server, mock, provider, state) = rejecting_provider(status).await;
+
+            let refused = agent_chat_dispatch(
+                State(state),
+                HeaderMap::new(),
+                Query(ChatQuery::default()),
+                Json(ChatRequestBody {
+                    message: "hello".to_string(),
+                    model: None,
+                    provider: Some(provider.clone()),
+                    temperature: None,
+                    session_id: None,
+                    context: None,
+                    render_mode: None,
+                }),
+            )
+            .await;
+
+            let Err((code, Json(body))) = refused else {
+                panic!("a rejected credential must fail the turn");
+            };
+            mock.assert_async().await;
+            assert_eq!(code, StatusCode::BAD_GATEWAY, "HTTP {status}: {body:?}");
+            assert_eq!(body.error, "provider_auth_failed", "HTTP {status}");
+            let detail = body.detail.expect("the answer names what happened");
+            assert!(detail.contains(&provider), "provider id missing: {detail}");
+            assert!(
+                detail.contains(&status.to_string()),
+                "upstream status missing: {detail}"
+            );
+            assert_no_credential_material(&detail);
+        }
+    }
+
+    /// The streaming route has no status line to change once the stream is open,
+    /// so its `error` event carries the same code, provider and status.
+    #[tokio::test]
+    async fn chat_stream_names_a_provider_that_rejected_the_credential() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let _proxy = loopback_no_proxy();
+        let tmp = tempfile::tempdir().expect("temp home");
+        let _restore = HomeGuard::set(tmp.path());
+        let (_server, mock, provider, state) = rejecting_provider(401).await;
+
+        let (events, _prompt) = drive_console_turn(&state, &provider, None, "hello", None).await;
+
+        mock.assert_async().await;
+        let failure = events
+            .iter()
+            .find(|event| event["type"] == "error")
+            .unwrap_or_else(|| {
+                panic!("a rejected credential must emit an error event: {events:?}")
+            });
+        let message = failure["message"].as_str().expect("error message");
+        assert!(
+            message.contains("provider_auth_failed"),
+            "the stream must name the code: {message}"
+        );
+        assert!(
+            message.contains(&provider),
+            "provider id missing: {message}"
+        );
+        assert!(
+            message.contains("401"),
+            "upstream status missing: {message}"
+        );
+        assert_no_credential_material(message);
+    }
+
     fn test_channel_message(
         id: &str,
         content: &str,
@@ -9759,6 +10691,399 @@ mod tests {
             thread_ts: None,
             reply_anchor: None,
             is_direct: false,
+        }
+    }
+
+    /// Every shared error constructor that takes caller text scrubs a raw
+    /// provider id before the body is serialized: no userinfo, no query
+    /// string, and the host stays. The test loops over all of them, so
+    /// removing the scrub from any one of them fails here.
+    #[tokio::test]
+    async fn error_bodies_drop_userinfo_and_query_from_a_raw_provider_id() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("temp home");
+        // `err_500` reads the active profile to redact its paths; a temp home
+        // keeps that read off the operator's real config.
+        let _restore = HomeGuard::set(tmp.path());
+
+        let raw = "custom:https://user:secret@host/v1?key=abc";
+        let bodies = [
+            ("err_400", err_400(raw)),
+            ("err_404", err_404(raw)),
+            ("err_403", err_403(raw)),
+            ("err_409", err_409(raw)),
+            ("err_500", err_500(anyhow::anyhow!("{raw}"))),
+            ("err_provider_auth_failed", err_provider_auth_failed(raw)),
+            ("err_provider_key_missing", err_provider_key_missing(raw)),
+        ];
+        for (name, (_status, Json(body))) in bodies {
+            let wire = serde_json::to_string(&body).expect("serialize error body");
+            assert!(!wire.contains("secret"), "{name} leaked userinfo: {wire}");
+            assert!(!wire.contains("key=abc"), "{name} leaked the query: {wire}");
+            assert!(wire.contains("host/v1"), "{name} dropped the host: {wire}");
+        }
+    }
+
+    /// A URL whose userinfo straddles the 200-character length bound must not
+    /// leave a partial credential in the body. The URL is redacted whole before
+    /// the text is cut, so the cut never sees a half-written userinfo.
+    #[tokio::test]
+    async fn turn_failure_body_redacts_a_url_cut_by_the_length_limit() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = tempfile::tempdir().expect("temp home");
+        let _restore = HomeGuard::set(tmp.path());
+
+        // 177 filler characters and `custom:` put `https://` at character 184.
+        // `user:sec` then ends at character 200, so the cut lands inside the
+        // userinfo.
+        let text = format!(
+            "{}custom:https://user:secret@host/v1?key=abc",
+            "x".repeat(177)
+        );
+        let (_status, Json(body)) = map_agent_error(anyhow::anyhow!("{text}"));
+        let detail = body.detail.unwrap_or_default();
+        assert!(!detail.contains("secret"), "leaked userinfo: {detail}");
+        assert!(!detail.contains("key=abc"), "leaked the query: {detail}");
+        assert!(
+            !detail.contains("user:sec"),
+            "leaked a partial userinfo: {detail}"
+        );
+    }
+
+    /// A provider name that carries a URL with userinfo and a query goes back to
+    /// the client as message text, so the text carries neither part.
+    #[test]
+    fn turn_failure_text_redacts_an_unknown_provider_name() {
+        let error = anyhow::Error::new(crate::providers::ProviderConfigError::UnknownProvider {
+            name: "foo:https://user:secret@host/v1?key=abc".to_string(),
+            guidance: "Run `rantaiclaw providers` to list them.".to_string(),
+        });
+
+        let failure = classify_turn_failure(&error);
+        let text = failure.text();
+
+        assert!(
+            !text.contains("secret"),
+            "userinfo reached the client: {text}"
+        );
+        assert!(
+            !text.contains("key=abc"),
+            "query reached the client: {text}"
+        );
+        assert!(text.contains("host/v1"), "host was removed: {text}");
+    }
+
+    /// The factory cuts an unknown name at 64 characters. The name is 40 `p`
+    /// characters and then a URL with userinfo, so the cut lands inside the
+    /// password. Userinfo must come out before the cut, or the kept part
+    /// carries `user:sec` past the redactor.
+    #[test]
+    fn turn_failure_text_redacts_a_name_cut_by_the_length_bound() {
+        let name = format!(
+            "{}custom:https://user:secretpassword@host/v1",
+            "p".repeat(40)
+        );
+        let error = crate::providers::create_provider(&name, None)
+            .err()
+            .expect("an unknown provider name is refused");
+
+        let failure = classify_turn_failure(&error);
+        let text = failure.text();
+
+        assert!(
+            !text.contains("secret"),
+            "userinfo reached the client: {text}"
+        );
+        assert!(
+            !text.contains("user:sec"),
+            "a cut inside userinfo reached the client: {text}"
+        );
+    }
+
+    /// A turn cannot tell the operator to fix the configuration when it
+    /// answers a 500 `internal_error` for a provider that has no key: the
+    /// key is the caller's to configure, not a server fault. The sync chat
+    /// route answers 400 with its own code, and the detail names the
+    /// provider and the setting to fill in, never a key value.
+    #[tokio::test]
+    async fn chat_with_an_unkeyed_provider_answers_provider_key_missing() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let _proxy = loopback_no_proxy();
+        let tmp = tempfile::tempdir().expect("temp home");
+        let _restore = HomeGuard::set(tmp.path());
+        // No stored key, no environment key: the provider has nothing to send.
+        let state = scripted_state();
+
+        let refused = agent_chat_dispatch(
+            State(state),
+            HeaderMap::new(),
+            Query(ChatQuery::default()),
+            Json(ChatRequestBody {
+                message: "hello".to_string(),
+                model: None,
+                provider: Some("openai".to_string()),
+                temperature: None,
+                session_id: None,
+                context: None,
+                render_mode: None,
+            }),
+        )
+        .await;
+
+        let Err((code, Json(body))) = refused else {
+            panic!("an unkeyed provider must fail the turn");
+        };
+        assert_eq!(code, StatusCode::BAD_REQUEST, "body: {body:?}");
+        assert_eq!(body.error, "provider_key_missing", "body: {body:?}");
+        let detail = body.detail.expect("the answer names what to configure");
+        assert!(detail.contains("openai"), "provider id missing: {detail}");
+        assert!(
+            detail.contains("OPENAI_API_KEY"),
+            "the setting to fill in is missing: {detail}"
+        );
+        assert_no_credential_material(&detail);
+    }
+
+    /// The streaming route has no status line to change once the stream is
+    /// open, so its `error` event carries the same code, provider and
+    /// setting a missing key needs.
+    #[tokio::test]
+    async fn chat_stream_with_an_unkeyed_provider_names_the_missing_key() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let _proxy = loopback_no_proxy();
+        let tmp = tempfile::tempdir().expect("temp home");
+        let _restore = HomeGuard::set(tmp.path());
+        let state = scripted_state();
+
+        use http_body_util::BodyExt as _;
+        let mut headers = HeaderMap::new();
+        headers.insert("accept", "text/event-stream".parse().unwrap());
+        let response = agent_chat_dispatch(
+            State(state),
+            headers,
+            Query(ChatQuery::default()),
+            Json(ChatRequestBody {
+                message: "hello".to_string(),
+                model: None,
+                provider: Some("openai".to_string()),
+                temperature: None,
+                session_id: None,
+                context: None,
+                render_mode: None,
+            }),
+        )
+        .await
+        .expect("sse response");
+        let mut body = response.into_body();
+        let mut buffer = String::new();
+        let mut events: Vec<serde_json::Value> = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(20), body.frame())
+                .await
+                .expect("turn produced a frame before the deadline");
+            let Some(frame) = frame else { break };
+            let frame = frame.expect("body frame");
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            buffer.push_str(&String::from_utf8_lossy(&data));
+            while let Some(end) = buffer.find("\n\n") {
+                let block: String = buffer.drain(..end + 2).collect();
+                for line in block.lines() {
+                    let Some(json) = line.strip_prefix("data: ") else {
+                        continue;
+                    };
+                    let Ok(ev) = serde_json::from_str::<serde_json::Value>(json) else {
+                        continue;
+                    };
+                    events.push(ev);
+                }
+            }
+        }
+
+        let failure = events
+            .iter()
+            .find(|event| event["type"] == "error")
+            .unwrap_or_else(|| panic!("an unkeyed provider must emit an error event: {events:?}"));
+        let message = failure["message"].as_str().expect("error message");
+        assert!(
+            message.contains("provider_key_missing"),
+            "the stream must name the code: {message}"
+        );
+        assert!(message.contains("openai"), "provider id missing: {message}");
+        assert!(
+            message.contains("OPENAI_API_KEY"),
+            "the setting to fill in is missing: {message}"
+        );
+        assert_no_credential_material(message);
+    }
+
+    /// A missing key classified directly: this is the arm the sync and SSE
+    /// routes share, so the variant carries the code, the provider and the
+    /// setting rather than an untyped sentence.
+    #[test]
+    fn turn_failure_carries_a_missing_key_with_its_code() {
+        let error = crate::providers::create_provider("openai", None)
+            .err()
+            .expect("an unkeyed provider is refused at the factory");
+
+        let failure = classify_turn_failure(&error);
+        let text = failure.text();
+
+        assert!(
+            matches!(failure, TurnFailure::ProviderKeyMissing(_)),
+            "a missing key is its own failure: {text}"
+        );
+        assert!(
+            text.contains("provider_key_missing"),
+            "the text names the code: {text}"
+        );
+        assert!(text.contains("openai"), "provider id missing: {text}");
+        assert!(
+            text.contains("OPENAI_API_KEY"),
+            "the setting to fill in is missing: {text}"
+        );
+    }
+
+    /// A factory that builds anyway and fails at request time — OpenRouter
+    /// stores `None` and answers on the call — must surface the same 400 the
+    /// factory-build refusal does. The error crosses the retry wrapper before
+    /// the gateway reads its type, so the wrapper must not flatten it.
+    #[tokio::test]
+    async fn chat_with_an_unkeyed_request_time_provider_answers_provider_key_missing() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let _proxy = loopback_no_proxy();
+        let tmp = tempfile::tempdir().expect("temp home");
+        let _restore = HomeGuard::set(tmp.path());
+
+        // provider id as the client sends it, the detail must name it, and the
+        // setting that supplies the key.
+        for (provider, shown_provider, setting) in [
+            (
+                "openrouter",
+                "openrouter",
+                "OPENROUTER_API_KEY or store a key in config",
+            ),
+            ("groq", "Groq", "store a key in config"),
+        ] {
+            let refused = agent_chat_dispatch(
+                State(scripted_state()),
+                HeaderMap::new(),
+                Query(ChatQuery::default()),
+                Json(ChatRequestBody {
+                    message: "hello".to_string(),
+                    model: None,
+                    provider: Some(provider.to_string()),
+                    temperature: None,
+                    session_id: None,
+                    context: None,
+                    render_mode: None,
+                }),
+            )
+            .await;
+
+            let Err((code, Json(body))) = refused else {
+                panic!("{provider}: an unkeyed provider must fail the turn");
+            };
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{provider}: {body:?}");
+            assert_eq!(body.error, "provider_key_missing", "{provider}: {body:?}");
+            let detail = body.detail.expect("the answer names what to configure");
+            assert!(
+                detail.contains(shown_provider),
+                "{provider}: provider missing from detail: {detail}"
+            );
+            assert!(
+                detail.contains(setting),
+                "{provider}: the way to fix it is missing from detail: {detail}"
+            );
+            assert_no_credential_material(&detail);
+        }
+    }
+
+    /// The streaming route reads the same turn failure, so a request-time
+    /// missing key appears in its `error` event with the code and the fix,
+    /// not as an outage.
+    #[tokio::test]
+    async fn chat_stream_with_an_unkeyed_request_time_provider_names_the_missing_key() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let _proxy = loopback_no_proxy();
+        let tmp = tempfile::tempdir().expect("temp home");
+        let _restore = HomeGuard::set(tmp.path());
+
+        use http_body_util::BodyExt as _;
+        for (provider, shown_provider, setting) in [
+            ("openrouter", "openrouter", "OPENROUTER_API_KEY"),
+            ("groq", "Groq", "store a key in config"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("accept", "text/event-stream".parse().unwrap());
+            let response = agent_chat_dispatch(
+                State(scripted_state()),
+                headers,
+                Query(ChatQuery::default()),
+                Json(ChatRequestBody {
+                    message: "hello".to_string(),
+                    model: None,
+                    provider: Some(provider.to_string()),
+                    temperature: None,
+                    session_id: None,
+                    context: None,
+                    render_mode: None,
+                }),
+            )
+            .await
+            .expect("sse response");
+            let mut body = response.into_body();
+            let mut buffer = String::new();
+            let mut events: Vec<serde_json::Value> = Vec::new();
+            loop {
+                let frame = tokio::time::timeout(Duration::from_secs(20), body.frame())
+                    .await
+                    .expect("turn produced a frame before the deadline");
+                let Some(frame) = frame else { break };
+                let frame = frame.expect("body frame");
+                let Ok(data) = frame.into_data() else {
+                    continue;
+                };
+                buffer.push_str(&String::from_utf8_lossy(&data));
+                while let Some(end) = buffer.find("\n\n") {
+                    let block: String = buffer.drain(..end + 2).collect();
+                    for line in block.lines() {
+                        let Some(json) = line.strip_prefix("data: ") else {
+                            continue;
+                        };
+                        let Ok(ev) = serde_json::from_str::<serde_json::Value>(json) else {
+                            continue;
+                        };
+                        events.push(ev);
+                    }
+                }
+            }
+
+            let failure = events
+                .iter()
+                .find(|event| event["type"] == "error")
+                .unwrap_or_else(|| {
+                    panic!("{provider}: an unkeyed provider must emit an error event: {events:?}")
+                });
+            let message = failure["message"].as_str().expect("error message");
+            assert!(
+                message.contains("provider_key_missing"),
+                "{provider}: the stream must name the code: {message}"
+            );
+            assert!(
+                message.contains(shown_provider),
+                "{provider}: provider missing from message: {message}"
+            );
+            assert!(
+                message.contains(setting),
+                "{provider}: the way to fix it is missing from message: {message}"
+            );
+            assert_no_credential_material(message);
         }
     }
 }

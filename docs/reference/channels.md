@@ -38,7 +38,7 @@ label fixes the contradiction without demoting anything.
 
 | Axis | Values | What it says | Who moves it |
 |---|---|---|---|
-| **support** | `supported`, `under development` | What the project undertakes. A bug in a supported channel is a bug we own, and `channel doctor` probes it | The owner. It is a product commitment |
+| **support** | `supported`, `under development`, `served by the gateway` | What the project undertakes. A bug in a supported channel is a bug we own, and `channel doctor` probes it. `served by the gateway` is held by one row only; see "The one row that is on neither rung" below | The owner. It is a product commitment |
 | **verification** | `verified`, `not yet verified` | Whether anyone has driven a round trip against the real platform | The checklist below, once the evidence exists |
 
 Both live in `CHANNEL_CATALOG` (`src/channels/mod.rs`), one row per channel, and
@@ -66,8 +66,24 @@ opposite of what this split is for. `committed_but_undriven_is_a_legitimate_stat
 in `src/channels/mod_tests.rs` fails if that set changes, so the demotion cannot
 happen quietly.
 
-"Under development" is not "broken" either. Twelve of these channels have tests
+"Under development" is not "broken" either. Ten of these channels have tests
 and several are in use.
+
+### The one row that is on neither rung
+
+`webhook` carries a third support value: **served by the gateway**. It is not a
+rung of the ladder. The two rungs answer how much the project commits to a
+channel; this value says who serves the row, for the one catalog row that has no
+`Channel` implementer to commit to.
+
+`webhook` is in the catalog because operators think of it as a channel, but
+`POST /webhook` is the gateway's own endpoint: there is no listener to start,
+no setup step refuses it and no doctor probe is registered for it. The
+verification checklist (below) cannot be run against a row with no channel
+behind it. It stays `not yet verified`, and it cannot become verified while it
+is gateway-served, for that reason and not because anyone failed to drive it.
+It is also not usable: `channel_is_usable` demands `Supported`, so the factory,
+the cron gate and every setup surface treat the webhook as they always did.
 
 ### How a channel becomes verified
 
@@ -107,7 +123,7 @@ probing three channels the owner committed to.
 | `discord` | supported | verified |
 | `slack` | supported | verified |
 | `mattermost` | under development | not yet verified |
-| `webhook` | under development | not yet verified |
+| `webhook` | served by the gateway | not yet verified |
 | `imessage` | under development | not yet verified |
 | `matrix` | under development | not yet verified |
 | `signal` | under development | not yet verified |
@@ -121,10 +137,11 @@ probing three channels the owner committed to.
 | `dingtalk` | under development | not yet verified |
 | `qq` | under development | not yet verified |
 
-`webhook` is in the catalog because operators think of it as a channel, but it is
-served by the gateway and is not a `Channel` implementer, so the checklist above
-cannot be run against it at all. It is under development by that fact rather than
-by a default, and it can never become verified while that stays true.
+`webhook` is in the catalog because operators think of it as a channel, but it
+is served by the gateway and is not a `Channel` implementer. Its support value
+says that, `served by the gateway`, rather than a maturity rung. The checklist
+above cannot be run against it, so it cannot become verified while that stays
+true.
 
 ---
 
@@ -326,20 +343,74 @@ Telegram, Discord, Lark, WhatsApp Cloud API and WhatsApp Web answer three more k
   fetched once per process on Telegram, whether or not `mention_only` is on, because the question
   comes up in every group rather than only where mentions are required.
 
-Approval replies (`/approve`, `/deny`) and pairing (`/bind`, `/claim`) are handled before any of
-these and behave as before. An approval reply that names a request handle is answered by the
+Slack pairs and approves with the same slash-free whole-message form it uses for runtime commands:
+`claim <code>` redeems an owner-capable code, `bind <code>` pairs as a chat user, and the verbs are
+case-insensitive. Only a whole message of those two tokens is a pairing attempt, so an ordinary
+sentence such as `claim the refund for order 12` still reaches the model. Hints printed for a Slack
+channel name the slash-free form; hints printed where the reader's channel is unknown name both
+forms.
+
+Approval replies (`/approve`, `/deny`, `/allow`) and pairing (`/bind`, `/claim`) are handled before
+any of these and behave as before. An approval reply that names a request handle is answered by the
 relay itself, whichever approval verb it uses (`approve`, `allow`, `y`, `n`, ...) and whether or
 not it carries the leading slash — a handle that names nothing pending resolves nothing, so the
 relay says so and lists what is still answerable in this chat. A slash-prefixed approval-form
 reply (`/approve`, `/deny`, `/allow`, or a slash-prefixed bare verb) that names nothing pending
 is answered the same way. A reply that is none of those — a slash-less non-handle-shaped token
-(`approve helm`), a bare verb (`ok`, `yes`), or plain chat — stays chat. An approval reply
-resolves a request only by its handle or its exact tool name: naming a command
-(`/approve kubectl`) resolves nothing. An answer says what it covers: `/allow
-<command>` answers the shell command gate and allowlists that basename for the
-life of the process — `--persist` writes it to disk as well, so it survives a
-restart — while `/approve <tool>` answers the tool gate and covers that one call
-only, granting no command.
+(`approve helm`), a bare verb (`ok`, `yes`), or plain chat — stays chat.
+
+Two relays answer approval replies, and they resolve a name differently:
+
+- **Tool approvals** resolve a request by its handle or its exact tool name, or, with a bare verb,
+  by the one request pending in this chat. `/approve <handle>` and `/approve <tool>` answer the
+  request; naming a command (`/approve kubectl` against a pending `shell` request) resolves
+  nothing, and the relay says so. A `--persist` tail makes the reply no tool approval at all, so
+  it resolves nothing.
+- **Shell approvals** resolve a request by the command's basename. `/approve brew` answers the
+  pending `brew` request. When several are pending in one chat, a bare verb does not pick one:
+  the reply lists them and asks for `/approve <name>` (`approve <name>` on Slack, whose client
+  swallows the slash).
+
+The forms each relay accepts, read from the reply parsers. The slash is optional everywhere, and
+verbs are matched without regard to case. The one exception is `y` against `Y` followed by a
+target, where case decides the meaning: `y` is one call and `Y` asks for a persistent allow. `n` and
+`N` both deny, and a bare `Y` is the same as a bare `y`. In the table, `<target>` is a request handle or exact tool name for tool approvals and a
+command name for shell approvals, and `<flag>` is one of `--persist`, `--save`, `-p` or `persist`.
+
+| Reply | Tool approvals | Shell approvals |
+|---|---|---|
+| `approve <target>`, `approved <target>` | One call. A handle resolves from any chat; a tool name resolves only a request raised in this chat. | One call. |
+| `approve <target> <flag>`, `approved <target> <flag>` | Not accepted: resolves nothing. | One call. The flag is ignored and the reply says so. |
+| `yes <target>`, `ok <target>` | Not accepted. | One call. A flag is ignored and the reply says so. |
+| `y <target>` | Not accepted. | One call. A flag is not accepted. |
+| `allow <target>` | Not accepted. | The command is allowlisted in every chat until restart. With a flag it is also written to disk. Not on a risk-gate prompt, see below. |
+| `Y <target>` | Not accepted. | The persistent allowlist grant, as `allow <target> <flag>`. A flag is not accepted. Not on a risk-gate prompt, see below. |
+| `deny <target>`, `reject <target>` | Denies that request, with the same handle and chat rule. | Denies that request. |
+| `n <target>`, `N <target>` | Not accepted. | Denies that request. A flag is not accepted. |
+| `approve`, `approved`, `yes`, `y`, `Y`, `ok`, `allow` alone | One call, for the one request pending in this chat. | One call, for the one request pending in this chat. |
+| `deny`, `reject`, `no`, `n`, `N` alone | Denies the one request pending in this chat. | Denies the one request pending, from any chat. |
+
+A reply that names a target takes exactly one target and, for shell approvals, at most one flag;
+anything more is chat.
+A verb alone resolves a request only when exactly one qualifies: a grant counts only requests
+raised in the same chat (channel and reply target), and with two or more the reply lists them and
+resolves none. A request with no chat, such as a direct CLI run, is never granted by a bare verb;
+name it. Every grant needs an owner; a deny does not.
+
+An answer says what it covers. `/approve`, `y`, `yes`, `ok` and the other plain-yes verbs
+cover one call only, on whichever relay accepts them (see the table): nothing is allowlisted and
+nothing is held, so the same command asks again on the next call. A tool approval's reply reads
+"Approved `<tool>` for one call only"; a shell approval's reply reads "Approved `<command>` for
+one call only". `/allow <command>` is the wider grant: the basename is allowlisted in every chat until the daemon restarts, and the
+reply reads "allowed in every chat until restart". `/allow <command> --persist` also writes it to
+disk, so it survives a restart. `Y <command>` persists too. `/approve <command> --persist` still
+covers one call only: the reply says `--persist` was ignored and, for an unallowed command, names
+`/allow <command> --persist` for the persistent grant. A risk-gate prompt answered with `/allow` or `Y` gives a medium-risk
+session grant, or a grant for this run only at high risk; it does not change the allowlist and
+cannot be persisted.
+Deny needs no owner — stopping a pending action is always safe — while every kind of grant needs one,
+and a refused non-owner is told to ask an owner for `/approve` (`approve` on Slack).
+
 Slack has no reset
 command: a new top-level message already starts a new conversation.
 

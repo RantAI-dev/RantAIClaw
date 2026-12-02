@@ -123,7 +123,7 @@ pub fn build_extractor(cfg: &KbConfig, sentinel: &str) -> KbResult<Box<dyn Extra
             // error instead of a config error (plan 113).
             if !model_id.contains('/') {
                 return Err(KbError::Config(format!(
-                    "unknown extractor '{model_id}': expected one of                      unpdf | mineru | hybrid | smart, or an OpenRouter model                      id (e.g. `openai/gpt-4.1-nano`)"
+                    "unknown extractor '{model_id}': expected one of unpdf | mineru | hybrid | smart, or an OpenRouter model id (e.g. `openai/gpt-4.1-nano`)"
                 )));
             }
             Ok(Box::new(vision_llm::VisionLlmExtractor::new(
@@ -135,7 +135,9 @@ pub fn build_extractor(cfg: &KbConfig, sentinel: &str) -> KbResult<Box<dyn Extra
 }
 
 /// Run `primary.extract`; if it returns `Err`, log + retry with `fallback`.
-/// Errors out only when both backends fail.
+/// Errors out only when both backends fail, and then with both causes, so an
+/// upstream outage on the primary is not hidden behind a document error from
+/// the fallback.
 ///
 /// Port of `extractors/index.ts:58-71`.
 pub async fn extract_with_fallback(
@@ -143,18 +145,108 @@ pub async fn extract_with_fallback(
     primary: &dyn Extractor,
     fallback: &dyn Extractor,
 ) -> KbResult<ExtractionResult> {
-    match primary.extract(bytes).await {
+    let primary_err = match primary.extract(bytes).await {
+        Ok(r) => return Ok(r),
+        Err(e) => e,
+    };
+    let msg = primary_err.to_string();
+    let truncated: String = msg.chars().take(120).collect();
+    tracing::warn!(
+        primary = primary.name(),
+        fallback = fallback.name(),
+        "primary extractor failed ({}); falling back",
+        truncated
+    );
+    match fallback.extract(bytes).await {
         Ok(r) => Ok(r),
-        Err(e) => {
-            let msg = e.to_string();
-            let truncated: String = msg.chars().take(120).collect();
-            tracing::warn!(
-                primary = primary.name(),
-                fallback = fallback.name(),
-                "primary extractor failed ({}); falling back",
-                truncated
-            );
-            fallback.extract(bytes).await
+        Err(fallback_err) => {
+            let p_msg: String = primary_err.to_string().chars().take(150).collect();
+            let f_msg: String = fallback_err.to_string().chars().take(150).collect();
+            let p_names = failing_service_names(std::slice::from_ref(&primary_err));
+            let f_names = failing_service_names(std::slice::from_ref(&fallback_err));
+            let causes = vec![primary_err, fallback_err];
+            Err(KbError::extraction_failed(
+                failing_service_names(&causes),
+                format!(
+                    "Both extractors failed: primary({p_names}): {p_msg}; fallback({f_names}): {f_msg}"
+                ),
+                causes,
+            ))
         }
+    }
+}
+
+/// The plain, user-facing names of the extractors that failed, read back from
+/// the causes' own `extractor` fields instead of a composite's internal
+/// `name()` label: when an upstream service was unreachable, the services
+/// that were; otherwise the extractors that rejected the document. A leaf
+/// names its service and a composite carries the names of what failed inside
+/// it, so a nested chain never leaks a `Fallback(...)`-style label into
+/// user-facing text.
+pub(crate) fn failing_service_names(causes: &[KbError]) -> String {
+    let upstream = causes
+        .iter()
+        .any(|c| matches!(c, KbError::ExtractorUnavailable { .. }));
+    let mut names: Vec<&str> = Vec::new();
+    for cause in causes {
+        let name = match cause {
+            KbError::ExtractorUnavailable { extractor, .. } if upstream => extractor,
+            KbError::Extraction { extractor, .. } if !upstream => extractor,
+            _ => continue,
+        };
+        if !names.contains(&name.as_str()) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return "unknown".to_string();
+    }
+    names.join(" and ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::failing_service_names;
+    use crate::kb::KbError;
+
+    fn unavailable(extractor: &str) -> KbError {
+        KbError::ExtractorUnavailable {
+            extractor: extractor.to_string(),
+            message: "unreachable".into(),
+        }
+    }
+
+    fn bad_document(extractor: &str) -> KbError {
+        KbError::Extraction {
+            extractor: extractor.to_string(),
+            message: "corrupt".into(),
+        }
+    }
+
+    #[test]
+    fn failing_service_names_deduplicates_the_same_service() {
+        let causes = [unavailable("MinerU service"), unavailable("MinerU service")];
+        assert_eq!(failing_service_names(&causes), "MinerU service");
+    }
+
+    #[test]
+    fn failing_service_names_joins_distinct_services_with_and() {
+        let causes = [unavailable("MinerU service"), unavailable("OCR service")];
+        assert_eq!(
+            failing_service_names(&causes),
+            "MinerU service and OCR service"
+        );
+    }
+
+    #[test]
+    fn failing_service_names_names_only_the_unreachable_services_when_one_is_down() {
+        let causes = [bad_document("unpdf"), unavailable("MinerU service")];
+        assert_eq!(failing_service_names(&causes), "MinerU service");
+    }
+
+    #[test]
+    fn failing_service_names_names_the_document_extractors_when_no_upstream_failed() {
+        let causes = [bad_document("unpdf"), bad_document("unpdf")];
+        assert_eq!(failing_service_names(&causes), "unpdf");
     }
 }

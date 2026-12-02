@@ -3126,6 +3126,10 @@ async fn process_channel_message_uses_runtime_default_model_from_store() {
 
 #[tokio::test]
 async fn maybe_apply_runtime_config_update_hot_reloads_owners_guest_gate_and_allowed_commands() {
+    // The shared resource: the process environment.
+    let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+    // The shared resource: the process-global proxy client cache.
+    let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
     // Owners / guest-gate / autonomy allowed-commands must hot-reload from
     // disk when the config-file stamp changes — no `channels run` restart.
     let temp = tempfile::TempDir::new().expect("temp dir");
@@ -3299,6 +3303,10 @@ fn allowlist_test_ctx(
 /// new list must reach the channel with no restart at all.
 #[tokio::test]
 async fn allowlist_edit_reaches_the_live_channel_without_restart() {
+    // The shared resource: the process environment.
+    let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+    // The shared resource: the process-global proxy client cache.
+    let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
     let temp = tempfile::TempDir::new().expect("temp dir");
     let config_path = temp.path().join("config.toml");
 
@@ -3357,6 +3365,10 @@ async fn allowlist_edit_reaches_the_live_channel_without_restart() {
 /// `allowlist_edit_reaches_the_live_channel_without_restart` already covers.
 #[tokio::test]
 async fn a_re_added_sender_reaches_the_live_channel_from_the_file_watch_alone() {
+    // The shared resource: the process environment.
+    let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+    // The shared resource: the process-global proxy client cache.
+    let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
     let temp = tempfile::TempDir::new().expect("temp dir");
     let config_path = temp.path().join("config.toml");
 
@@ -3429,6 +3441,10 @@ async fn a_re_added_sender_reaches_the_live_channel_from_the_file_watch_alone() 
 /// `allowlist_edit_reaches_the_live_channel_without_restart` already covers.
 #[tokio::test]
 async fn a_revoked_sender_is_dropped_by_dispatch_after_the_refresh() {
+    // The shared resource: the process environment.
+    let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+    // The shared resource: the process-global proxy client cache.
+    let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
     let temp = tempfile::TempDir::new().expect("temp dir");
     let config_path = temp.path().join("config.toml");
 
@@ -3493,6 +3509,10 @@ async fn a_revoked_sender_is_dropped_by_dispatch_after_the_refresh() {
 /// API key, which is the same shape as the autonomy bug fixed earlier.
 #[tokio::test]
 async fn allowlist_applies_even_when_the_provider_fails_to_build() {
+    // The shared resource: the process environment.
+    let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+    // The shared resource: the process-global proxy client cache.
+    let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
     let temp = tempfile::TempDir::new().expect("temp dir");
     let config_path = temp.path().join("config.toml");
 
@@ -3574,6 +3594,10 @@ fn write_broken_provider_config(
 /// — and the stamp advanced, so nothing retried it.
 #[tokio::test]
 async fn owner_removal_applies_even_when_the_provider_fails_to_build() {
+    // The shared resource: the process environment.
+    let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+    // The shared resource: the process-global proxy client cache.
+    let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
     let temp = tempfile::TempDir::new().expect("temp dir");
     let config_path = temp.path().join("config.toml");
     let channel = Arc::new(TelegramRecordingChannel::default());
@@ -3622,6 +3646,10 @@ async fn owner_removal_applies_even_when_the_provider_fails_to_build() {
 /// staying wider than the operator asked for.
 #[tokio::test]
 async fn guest_gate_applies_when_the_provider_fails_to_build() {
+    // The shared resource: the process environment.
+    let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+    // The shared resource: the process-global proxy client cache.
+    let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
     let temp = tempfile::TempDir::new().expect("temp dir");
     let config_path = temp.path().join("config.toml");
     let channel = Arc::new(TelegramRecordingChannel::default());
@@ -3667,6 +3695,10 @@ async fn guest_gate_applies_when_the_provider_fails_to_build() {
 /// include-list shape it did not — and neither would any field added later.
 #[tokio::test]
 async fn a_non_excluded_defaults_field_is_applied_when_the_provider_fails() {
+    // The shared resource: the process environment.
+    let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+    // The shared resource: the process-global proxy client cache.
+    let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
     let temp = tempfile::TempDir::new().expect("temp dir");
     let config_path = temp.path().join("config.toml");
     let channel = Arc::new(TelegramRecordingChannel::default());
@@ -3700,6 +3732,10 @@ async fn a_non_excluded_defaults_field_is_applied_when_the_provider_fails() {
 /// "Applied updated channel runtime config from disk" and got nothing.
 #[tokio::test]
 async fn autonomous_tools_change_is_applied_on_reload() {
+    // The shared resource: the process environment.
+    let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+    // The shared resource: the process-global proxy client cache.
+    let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
     let temp = tempfile::TempDir::new().expect("temp dir");
     let config_path = temp.path().join("config.toml");
     let channel = Arc::new(TelegramRecordingChannel::default());
@@ -3732,6 +3768,10 @@ async fn autonomous_tools_change_is_applied_on_reload() {
 /// temp-file-and-rename write makes a briefly-absent config real.
 #[tokio::test]
 async fn unreadable_config_warns_once_and_does_not_advance_the_stamp() {
+    // The shared resource: the process environment.
+    let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+    // The shared resource: the process-global proxy client cache.
+    let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
     let temp = tempfile::TempDir::new().expect("temp dir");
     let config_path = temp.path().join("config.toml");
     let channel = Arc::new(TelegramRecordingChannel::default());
@@ -4027,6 +4067,10 @@ async fn the_startup_channel_prompt_names_no_preset_the_gate_does_not_enforce() 
 /// its own.
 #[tokio::test]
 async fn two_runtimes_do_not_share_applied_config_state() {
+    // The shared resource: the process environment.
+    let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+    // The shared resource: the process-global proxy client cache.
+    let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
     let temp_a = tempfile::TempDir::new().expect("temp dir");
     let temp_b = tempfile::TempDir::new().expect("temp dir");
     let ctx_a = allowlist_test_ctx(temp_a.path(), Arc::new(TelegramRecordingChannel::default()));
@@ -4061,6 +4105,10 @@ async fn two_runtimes_do_not_share_applied_config_state() {
 /// on a config reload, without a restart.
 #[tokio::test]
 async fn maybe_apply_runtime_config_update_rereads_the_preset_marker_when_provider_build_fails() {
+    // The shared resource: the process environment.
+    let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+    // The shared resource: the process-global proxy client cache.
+    let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
     use crate::approval::policy_writer::PolicyPreset;
 
     let temp = tempfile::TempDir::new().expect("temp dir");
@@ -4291,6 +4339,10 @@ async fn maybe_apply_runtime_config_update_rereads_the_preset_marker_when_provid
 
 #[tokio::test]
 async fn maybe_apply_runtime_config_update_clears_pinned_sender_on_provider_switch() {
+    // The shared resource: the process environment.
+    let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+    // The shared resource: the process-global proxy client cache.
+    let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
     // A per-sender override (set via /model in-channel) pins that sender to a
     // provider. A Web-UI provider switch rewrites config.toml; the reload must
     // CLEAR the override so the pinned sender follows the new default —
@@ -4394,6 +4446,10 @@ async fn maybe_apply_runtime_config_update_clears_pinned_sender_on_provider_swit
 
 #[tokio::test]
 async fn maybe_apply_runtime_config_update_keeps_provider_and_records_reason_on_build_failure() {
+    // The shared resource: the process environment.
+    let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+    // The shared resource: the process-global proxy client cache.
+    let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
     // Switching to a provider that can't be built (unknown / no usable key)
     // must NOT swap the channel onto a broken provider: keep the working one,
     // advance the stamp (no per-message retry loop), and record the reason.
@@ -4920,6 +4976,39 @@ async fn channel_add_reports_guidance_without_failing() {
     assert!(text.contains("onboard"), "points at the command that works");
 }
 
+/// Guidance is only an informational outcome for a type the catalog knows.
+/// A type that is not in the catalog is a usage error and must exit non-zero.
+#[tokio::test]
+async fn channel_add_unknown_type_returns_error() {
+    let config = Config::default();
+    let err = admin::handle_command(
+        crate::ChannelCommands::Add {
+            channel_type: "nosuch".to_string(),
+        },
+        &config,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(err.to_string().contains("nosuch"), "{err}");
+}
+
+/// A name that is not in the channel catalog is a usage error for `channel remove`.
+#[tokio::test]
+async fn channel_remove_unknown_name_returns_error() {
+    let config = Config::default();
+    let err = admin::handle_command(
+        crate::ChannelCommands::Remove {
+            name: "nosuch".to_string(),
+        },
+        &config,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(err.to_string().contains("nosuch"), "{err}");
+}
+
 /// Same for `channel remove`.
 #[tokio::test]
 async fn channel_remove_reports_guidance_without_failing() {
@@ -4960,19 +5049,23 @@ fn channel_remove_guidance_names_the_resolved_config_path() {
     );
 }
 
-/// The two CLI declarations of `channel add`/`channel remove` (the library
-/// enum in `lib.rs` and the binary's own enum in `main.rs`) must stay
-/// word-for-word identical, and neither may name `~/.rantaiclaw/config.toml`:
+/// `channel add`/`channel remove` must not name `~/.rantaiclaw/config.toml`:
 /// with profiles the active config can live anywhere, so guidance pointing at
-/// a fixed path sends the operator to a file the daemon does not read.
+/// a fixed path sends the operator to a file the daemon does not read. Both
+/// must point at the active profile's `config.toml` instead.
+///
+/// The CLI enums used to be declared twice (the library's in `lib.rs` and a
+/// second copy in `main.rs`) and this test also compared the two word for
+/// word. The binary now renders the library's enum, so `lib.rs` holds the only
+/// declaration and there is one place to check.
 #[test]
-fn channel_add_and_remove_long_help_match_across_the_two_cli_declarations() {
-    /// Slice the `ChannelCommands` enum body out of a CLI source file. The
-    /// body ends at the first column-0 `}`, which is where both enums close.
+fn channel_add_and_remove_long_help_names_the_profile_config() {
+    /// Slice the `ChannelCommands` enum body out of `lib.rs`. The body ends
+    /// at the first column-0 `}`, which is where the enum closes.
     fn enum_body(src: &str) -> &str {
         let start = src
             .find("enum ChannelCommands")
-            .expect("the enum is declared in both files");
+            .expect("the enum is declared in lib.rs");
         let end = src[start..]
             .find("\n}\n")
             .expect("the enum body closes at a column-0 brace")
@@ -4992,40 +5085,24 @@ fn channel_add_and_remove_long_help_match_across_the_two_cli_declarations() {
         &body[start..end]
     }
 
-    let lib = enum_body(include_str!("../lib.rs"));
-    let main = enum_body(include_str!("../main.rs"));
+    let cli = enum_body(include_str!("../lib.rs"));
 
     assert!(
-        !lib.contains("~/.rantaiclaw/config.toml"),
-        "the library CLI must not name a fixed config path: {lib}"
-    );
-    assert!(
-        !main.contains("~/.rantaiclaw/config.toml"),
-        "the binary CLI must not name a fixed config path: {main}"
+        !cli.contains("~/.rantaiclaw/config.toml"),
+        "the CLI must not name a fixed config path: {cli}"
     );
 
     const ADD: &str = "Add a channel configuration.";
     const REMOVE: &str = "Remove a channel configuration.";
-    assert_eq!(
-        long_about(lib, ADD),
-        long_about(main, ADD),
-        "`channel add` long help must be identical in both CLI declarations"
-    );
-    assert_eq!(
-        long_about(lib, REMOVE),
-        long_about(main, REMOVE),
-        "`channel remove` long help must be identical in both CLI declarations"
-    );
-
     assert!(
-        long_about(lib, ADD).contains("the active profile's `config.toml`"),
+        long_about(cli, ADD).contains("the active profile's `config.toml`"),
         "`channel add` help must point at the profile in use: {}",
-        long_about(lib, ADD)
+        long_about(cli, ADD)
     );
     assert!(
-        long_about(lib, REMOVE).contains("the active profile's `config.toml`"),
+        long_about(cli, REMOVE).contains("the active profile's `config.toml`"),
         "`channel remove` help must point at the profile in use: {}",
-        long_about(lib, REMOVE)
+        long_about(cli, REMOVE)
     );
 }
 
@@ -5225,6 +5302,7 @@ pub(crate) fn config_with_only_channel(key: &str) -> Config {
 /// Collect the WARN lines emitted while `run` executes. Thread-local via a
 /// scoped subscriber, so parallel tests cannot see each other's events.
 fn warnings_from(run: impl FnOnce()) -> String {
+    let _capture = crate::test_capture::CAPTURE_LOCK.blocking_lock();
     #[derive(Clone, Default)]
     struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -5332,14 +5410,99 @@ fn locked_channel_key_for_provisioner_never_refuses_a_non_channel_topic() {
     );
 }
 
-/// `webhook` carries an `UnderDevelopment` catalog row, but it is served by
-/// the gateway, not opened by a setup/pairing surface — it is explicitly not
-/// an entry point this lock covers, so it must never be refused as "locked".
+/// `webhook` is in the catalog but is not a `Channel` implementer. The
+/// gateway serves its route, so it is listed in `NON_CHANNEL_CATALOG_KEYS`
+/// and the lock never covers it: there is no setup or pairing surface that
+/// could refuse it.
 #[test]
 fn locked_channel_key_for_provisioner_never_refuses_webhook() {
     assert_eq!(
         crate::channels::locked_channel_key_for_provisioner("webhook"),
         None
+    );
+}
+
+/// The webhook row reads `served by the gateway`, not a maturity rung, and it
+/// is not usable. The row describes who serves it; the usability rule still
+/// demands `Supported`, which the row has never carried. A future "just mark
+/// it Supported" edit fails here, because that would hand a channel with no
+/// `Channel` implementation to the factory, the cron gate and the prompt gate.
+///
+/// The wire value is pinned because the console reads it: `gateway_served` is
+/// what leaves claw-ui's locked list (it filters on the old
+/// `under_development` value) while staying a row no runtime surface accepts.
+#[test]
+fn the_webhook_row_is_gateway_served_and_never_usable() {
+    let (_, _, support, verification) = CHANNEL_CATALOG
+        .iter()
+        .copied()
+        .find(|(key, _, _, _)| *key == "webhook")
+        .expect("webhook is in the catalog");
+    assert_eq!(
+        support,
+        ChannelSupport::GatewayServed,
+        "the webhook row says who serves it, not how mature it is"
+    );
+    assert_eq!(
+        verification,
+        ChannelVerification::NotDriven,
+        "no one has driven a round trip through the webhook route's checklist"
+    );
+    assert!(
+        !crate::channels::channel_is_usable("webhook"),
+        "the webhook is served by the gateway; it is not a Channel implementer \
+         and must never reach the factory, the cron gate or the prompt gate"
+    );
+    let value = serde_json::to_value(support).expect("support serializes");
+    assert_eq!(
+        value,
+        serde_json::json!("gateway_served"),
+        "the wire value on /api/v1/channels is part of the console contract"
+    );
+}
+
+/// A configured webhook runs, because the gateway serves it, so the roster note
+/// must never say "not started" about it. The "· not started" special case
+/// stays exactly where it was: a configured, genuinely locked channel. The
+/// support value is read from the catalog row, so this test tracks the row
+/// rather than a hand-typed copy of it.
+#[test]
+fn a_configured_webhook_note_says_it_is_served_never_not_started() {
+    let (_, _, support, verification) = CHANNEL_CATALOG
+        .iter()
+        .copied()
+        .find(|(key, _, _, _)| *key == "webhook")
+        .expect("webhook is in the catalog");
+    let note = channel_roster_note(true, support, verification);
+    assert!(
+        !note.contains("not started"),
+        "the webhook is served by the gateway; a configured webhook runs, got: {note}"
+    );
+    assert_eq!(
+        note,
+        format!(
+            "configured · {} · {}",
+            support.label(),
+            verification.label()
+        ),
+        "a configured gateway-served row renders the ordinary configured line"
+    );
+}
+
+/// A config whose only catalog entry is the webhook must produce no wont-start
+/// warning at daemon start: the gateway serves the webhook, so there is
+/// nothing configured that will fail to start. The warn loop skips
+/// `NON_CHANNEL_CATALOG_KEYS` and must keep skipping it.
+#[test]
+fn a_webhook_only_config_gets_no_wont_start_warning() {
+    let config = config_with_only_channel("webhook");
+    let logged = warnings_from(|| {
+        crate::channels::warn_configured_channels_that_will_not_start(&config);
+    });
+    assert!(
+        !logged.contains("webhook"),
+        "the gateway serves the webhook; a wont-start warning about it would be \
+         false: {logged:?}"
     );
 }
 
@@ -5631,8 +5794,7 @@ fn each_whatsapp_transport_finds_only_its_own_allowlist() {
 async fn channel_pair_refuses_whatsapp_only_where_whatsapp_web_is_what_runs() {
     let _guard = crate::test_env::ENV_LOCK.lock().await;
     let tmp = tempfile::TempDir::new().unwrap();
-    let prev_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", tmp.path());
+    let _home = crate::test_env::HomeGuard::set(tmp.path());
 
     let mut web_only = Config::default();
     web_only.channels_config.whatsapp_web = Some(crate::config::schema::WhatsAppWebConfig {
@@ -5662,13 +5824,6 @@ async fn channel_pair_refuses_whatsapp_only_where_whatsapp_web_is_what_runs() {
     let minted = admin::handle_command(pair(), &with_cloud).await;
     let stored_after_mint = store.as_ref().is_ok_and(|path| path.exists());
 
-    // Restored before asserting, so a failure here cannot leave HOME pointing
-    // at a deleted directory for every later test.
-    match prev_home {
-        Some(h) => std::env::set_var("HOME", h),
-        None => std::env::remove_var("HOME"),
-    }
-
     let err = refused.expect_err("a code no listener accepts must be refused, not minted");
     assert!(
         err.to_string().contains("whatsapp_web"),
@@ -5690,8 +5845,7 @@ async fn channel_pair_refuses_whatsapp_only_where_whatsapp_web_is_what_runs() {
 async fn channel_pair_refuses_a_locked_channel_but_not_gateway() {
     let _guard = crate::test_env::ENV_LOCK.lock().await;
     let tmp = tempfile::TempDir::new().unwrap();
-    let prev_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", tmp.path());
+    let _home = crate::test_env::HomeGuard::set(tmp.path());
 
     // A supported channel mints only when it is configured; without a Telegram
     // section the not-configured refusal would trip on the `usable` case.
@@ -5718,11 +5872,6 @@ async fn channel_pair_refuses_a_locked_channel_but_not_gateway() {
     let usable_result = admin::handle_command(usable, &config).await;
     let gateway_result = admin::handle_command(gateway, &config).await;
 
-    match prev_home {
-        Some(h) => std::env::set_var("HOME", h),
-        None => std::env::remove_var("HOME"),
-    }
-
     let err = locked_result.expect_err("a locked channel must be refused");
     assert!(
         err.to_string()
@@ -5740,8 +5889,7 @@ async fn channel_pair_refuses_a_locked_channel_but_not_gateway() {
 async fn channel_pair_refuses_an_unknown_surface_and_leaves_the_store_empty() {
     let _guard = crate::test_env::ENV_LOCK.lock().await;
     let tmp = tempfile::TempDir::new().unwrap();
-    let prev_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", tmp.path());
+    let _home = crate::test_env::HomeGuard::set(tmp.path());
 
     let config = Config::default();
     let result = admin::handle_command(
@@ -5756,11 +5904,6 @@ async fn channel_pair_refuses_an_unknown_surface_and_leaves_the_store_empty() {
     .await;
     let store = admin::pairing_profile_root().map(|root| root.join("pairing_codes.json"));
     let stored = store.as_ref().is_ok_and(|path| path.exists());
-
-    match prev_home {
-        Some(h) => std::env::set_var("HOME", h),
-        None => std::env::remove_var("HOME"),
-    }
 
     let err = result.expect_err("an unknown surface must be refused, not minted");
     assert!(
@@ -5778,8 +5921,7 @@ async fn channel_pair_refuses_an_unknown_surface_and_leaves_the_store_empty() {
 async fn channel_pair_refuses_a_catalog_channel_that_is_not_configured() {
     let _guard = crate::test_env::ENV_LOCK.lock().await;
     let tmp = tempfile::TempDir::new().unwrap();
-    let prev_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", tmp.path());
+    let _home = crate::test_env::HomeGuard::set(tmp.path());
 
     let config = Config::default();
     let result = admin::handle_command(
@@ -5794,11 +5936,6 @@ async fn channel_pair_refuses_a_catalog_channel_that_is_not_configured() {
     .await;
     let store = admin::pairing_profile_root().map(|root| root.join("pairing_codes.json"));
     let stored = store.as_ref().is_ok_and(|path| path.exists());
-
-    match prev_home {
-        Some(h) => std::env::set_var("HOME", h),
-        None => std::env::remove_var("HOME"),
-    }
 
     let err = result
         .expect_err("an unconfigured channel must be refused, not minted")
@@ -5818,8 +5955,7 @@ async fn channel_pair_refuses_a_catalog_channel_that_is_not_configured() {
 async fn the_issue_pairing_code_tool_refuses_unknown_and_unconfigured_surfaces() {
     let _guard = crate::test_env::ENV_LOCK.lock().await;
     let tmp = tempfile::TempDir::new().unwrap();
-    let prev_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", tmp.path());
+    let _home = crate::test_env::HomeGuard::set(tmp.path());
 
     let tool = crate::tools::issue_pairing_code::IssuePairingCodeTool::new(
         Arc::new(crate::security::SecurityPolicy::default()),
@@ -5833,11 +5969,6 @@ async fn the_issue_pairing_code_tool_refuses_unknown_and_unconfigured_surfaces()
         .execute(serde_json::json!({"channel": "telegram"}))
         .await
         .unwrap();
-
-    match prev_home {
-        Some(h) => std::env::set_var("HOME", h),
-        None => std::env::remove_var("HOME"),
-    }
 
     assert!(
         !unknown.success,
@@ -5871,16 +6002,10 @@ async fn the_issue_pairing_code_tool_refuses_unknown_and_unconfigured_surfaces()
 async fn channel_pair_mints_for_a_configured_channel() {
     let _guard = crate::test_env::ENV_LOCK.lock().await;
     let tmp = tempfile::TempDir::new().unwrap();
-    let prev_home = std::env::var_os("HOME");
-    std::env::set_var("HOME", tmp.path());
+    let _home = crate::test_env::HomeGuard::set(tmp.path());
 
     let (config, _cfg_path) = telegram_config_in(&tmp, &[]);
     let code = admin::pair_channel("telegram", &config, 15, None, true);
-
-    match prev_home {
-        Some(h) => std::env::set_var("HOME", h),
-        None => std::env::remove_var("HOME"),
-    }
 
     let code = code.expect("a configured channel must mint");
     assert!(!code.is_empty(), "the minted code must be non-empty");
@@ -6795,6 +6920,74 @@ async fn the_runtime_closes_channels_only_after_dispatch_has_finished() {
     );
 }
 
+/// Counts `flush` calls only: the runtime-teardown test below asserts on the
+/// flush, and nothing else about the observer matters to it.
+struct FlushCountingObserver {
+    flush_count: Arc<AtomicUsize>,
+}
+
+impl crate::observability::Observer for FlushCountingObserver {
+    fn record_event(&self, _event: &crate::observability::ObserverEvent) {}
+    fn record_metric(&self, _metric: &crate::observability::traits::ObserverMetric) {}
+    fn flush(&self) {
+        self.flush_count.fetch_add(1, Ordering::SeqCst);
+    }
+    fn name(&self) -> &str {
+        "flush-counting"
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// A graceful stop of the channel runtime — the token cancelled, dispatch
+/// returned, listeners joined — must flush the context's observer. The
+/// standalone `channels` server and the TUI-hosted runtime own no observer
+/// above [`run_channel_runtime`], so this flush is the only one they get.
+#[tokio::test(start_paused = true)]
+async fn run_channel_runtime_flushes_the_observer_after_the_listeners_stop() {
+    let _env = crate::test_env::ENV_LOCK.lock().await;
+    let home = TempDir::new().expect("temp home");
+    let _home = crate::test_env::HomeGuard::set(home.path());
+
+    let flush_count = Arc::new(AtomicUsize::new(0));
+    let ctx = dispatch_ctx_with_observer(
+        vec![],
+        Arc::new(SlowProvider {
+            delay: Duration::from_mins(10),
+        }),
+        routing::RuntimeConfigSlot::default(),
+        Arc::new(FlushCountingObserver {
+            flush_count: Arc::clone(&flush_count),
+        }),
+    );
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let runtime = ChannelRuntime {
+        ctx,
+        channels: vec![],
+        tx,
+        rx,
+        max_in_flight_messages: 4,
+        initial_backoff_secs: 1,
+        max_backoff_secs: 1,
+    };
+    let shutdown = CancellationToken::new();
+    let running = tokio::spawn(run_channel_runtime(runtime, shutdown.clone(), None));
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(16), running)
+        .await
+        .expect("the runtime must stop inside the 16-second drain")
+        .expect("the runtime must not panic")
+        .expect("the runtime must stop cleanly");
+
+    assert!(
+        flush_count.load(Ordering::SeqCst) >= 1,
+        "a graceful channel runtime shutdown must flush its observer"
+    );
+}
+
 /// Provider that holds every call on a `Notify` gate. Lets a test pin a worker
 /// inside `chat_with_history` for as long as the busy check needs.
 struct GateHeldProvider {
@@ -7069,6 +7262,94 @@ async fn webhook_dispatch_wiring_publishes_request_sender_for_gateway_to_use() {
         matches!(after, BusRequestRejection::Closed),
         "post-teardown request must take the Closed arm, not a stale reply"
     );
+}
+
+/// `spawn_webhook_dispatch` is the path the standalone gateway takes for its
+/// webhooks. It used to call `build_channel_runtime(config, None)`, so the
+/// dispatch loop recorded tool-call events through a private observer that
+/// nobody ever flushed. The gateway now owns one observer, hands it to this
+/// function, and flushes it on shutdown; this asserts the exact `Arc` handed
+/// in is the one the dispatch loop records through.
+///
+/// Mutation: pass `None` to `build_channel_runtime` inside
+/// `spawn_webhook_dispatch` (its pre-fix form) and the injected observer's
+/// event count stays zero — this test fails.
+#[tokio::test]
+async fn webhook_dispatch_records_through_the_injected_observer() {
+    let _env = crate::test_env::ENV_LOCK.lock().await;
+    let home = TempDir::new().expect("temp home");
+    let _home = crate::test_env::HomeGuard::set(home.path());
+
+    struct EventCountingObserver {
+        event_count: Arc<AtomicUsize>,
+    }
+    impl crate::observability::Observer for EventCountingObserver {
+        fn record_event(&self, _event: &crate::observability::ObserverEvent) {
+            self.event_count.fetch_add(1, Ordering::SeqCst);
+        }
+        fn record_metric(&self, _metric: &crate::observability::traits::ObserverMetric) {}
+        fn flush(&self) {}
+        fn name(&self) -> &str {
+            "event-counting"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    let mut config = crate::config::Config::default();
+    config.workspace_dir = home.path().to_path_buf();
+    config.default_model = Some("test-model".into());
+    config.channels_config.telegram = Some(crate::config::schema::TelegramConfig {
+        bot_token: "123:TEST".into(),
+        allowed_users: vec!["*".into()],
+        stream_mode: crate::config::schema::StreamMode::Off,
+        draft_update_interval_ms: 1000,
+        interrupt_on_new_message: false,
+        mention_only: false,
+    });
+
+    let event_count = Arc::new(AtomicUsize::new(0));
+    let observer: Arc<dyn crate::observability::Observer> = Arc::new(EventCountingObserver {
+        event_count: Arc::clone(&event_count),
+    });
+
+    let bus = Arc::new(ChannelBus::default());
+    let shutdown = CancellationToken::new();
+    let handle =
+        spawn_webhook_dispatch(&config, Some(observer), shutdown.clone(), Arc::clone(&bus))
+            .await
+            .expect("build_channel_runtime must succeed")
+            .expect("a configured channel yields a webhook dispatch loop");
+
+    bus.try_send(traits::ChannelMessage {
+        id: "msg-webhook-observer".into(),
+        sender: "rantaiclaw_user".into(),
+        reply_target: "chat-webhook-observer".into(),
+        content: "hello".into(),
+        channel: "telegram".into(),
+        timestamp: 1,
+        thread_ts: None,
+        reply_anchor: None,
+        sender_aliases: Vec::new(),
+        is_direct: true,
+    })
+    .await
+    .expect("the dispatch loop must be reachable through the bus");
+
+    for _ in 0..200 {
+        if event_count.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        event_count.load(Ordering::SeqCst) >= 1,
+        "webhook dispatch must record through the observer the gateway injected and flushes"
+    );
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(10), handle).await;
 }
 
 /// A worker that panics inside `process_channel_message` used to leak its
@@ -12579,10 +12860,16 @@ fn count_unquoted(line: &str, needle: char) -> usize {
     count
 }
 
-/// Plan 121's closing invariant: the module's public **function** surface is
-/// exactly the symbols that were reachable from outside `src/channels/` before
-/// the decomposition started. Ten modules now exist where one did; without this
-/// a later extraction can widen the API by accident, one `pub use` at a time.
+/// The module's public **function** surface is exactly the symbols that were
+/// reachable from outside `src/channels/` before the decomposition started.
+/// Ten modules now exist where one did; without this a later extraction can
+/// widen the API by accident, one `pub use` at a time.
+///
+/// The surface was widened on purpose: the binary no longer compiles
+/// `src/channels/` as its own crate, so the symbols its CLI renders
+/// (`channel_roster_note`, `locked_channel_key_for_provisioner`) and the four
+/// admin functions it dispatches are reachable from outside the module.
+/// `status` and the `setup`/`channel` gates need them.
 ///
 /// Channel types (`pub use telegram::TelegramChannel`, …) and the `Channel` /
 /// `SendMessage` traits are deliberately not counted: they were public before
@@ -12626,8 +12913,10 @@ fn channels_module_public_surface_is_the_documented_ten() {
 
     let expected = vec![
         "build_system_prompt_with_mode".to_string(),
+        "channel_roster_note".to_string(),
         "channel_supports_announce_delivery".to_string(),
         "doctor_channels".to_string(),
+        "locked_channel_key_for_provisioner".to_string(),
         "start_channels_with_cancellation".to_string(),
     ];
     assert_eq!(
@@ -12636,9 +12925,10 @@ fn channels_module_public_surface_is_the_documented_ten() {
          side effect of an extraction — update this list deliberately."
     );
 
-    // The remaining external symbols are `pub(crate)` because `main.rs` compiles
-    // this tree as its own crate: `handle_command`, `channel_roster`,
-    // `announce_daemon_reload`, `reload_managed_daemon`, `build_configured_channels`.
+    // The remaining external symbols the binary dispatches are `pub` re-exports
+    // of `admin::` now (`handle_command`, `channel_roster`,
+    // `announce_daemon_reload`, `reload_managed_daemon`); the gateway still
+    // reaches `build_configured_channels` crate-internally.
     for crate_level in [
         "announce_daemon_reload",
         "channel_roster",
@@ -13250,7 +13540,7 @@ fn roster_note_distinguishes_all_three_states() {
 /// line. The absence is what made it survive two waves of reading.
 ///
 /// The fixture is a POSIX-shell MCP server, the same shape
-/// `tests/mcp_client_transport.rs` uses: a real child process speaking real
+/// `tests/it/mcp_client_transport.rs` uses: a real child process speaking real
 /// stdio JSON-RPC, so this asserts the wiring rather than a mock of it.
 #[tokio::test]
 async fn a_configured_mcp_server_reaches_the_channel_tool_registry() {
@@ -15611,6 +15901,8 @@ async fn a_channel_reload_that_adds_a_route_makes_the_next_turn_use_it() {
     // so the tests that read it run one at a time.
     let _recording = crate::providers::tests::RECORDING_LOCK.lock().await;
     let (_env, _audit) = crate::test_env::redirect_audit_temp().await;
+    // The shared resource: the process-global proxy client cache.
+    let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
     // The environment may name a provider or a model of its own, and the
     // reload reads the environment over the file — so the file must be what
     // this test is about.

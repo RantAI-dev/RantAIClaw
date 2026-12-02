@@ -31,6 +31,8 @@ pub mod ollama;
 #[cfg(feature = "legacy-providers")]
 pub mod openai;
 pub mod openrouter;
+pub(crate) mod provider_auth;
+pub(crate) mod provider_key_missing;
 pub mod reliable;
 pub(crate) mod removed_login;
 mod renewing_credential;
@@ -435,7 +437,9 @@ pub fn scrub_secret_patterns(input: &str) -> String {
 
 /// Sanitize API error text by scrubbing secrets and truncating length.
 pub fn sanitize_api_error(input: &str) -> String {
-    let scrubbed = scrub_secret_patterns(input);
+    // Redact URLs before truncating: a URL cut at the limit loses its `@`,
+    // and the log writer would then pass the start of its password through.
+    let scrubbed = scrub_secret_patterns(&crate::logging::redact_urls(input));
 
     if scrubbed.chars().count() <= MAX_API_ERROR_CHARS {
         return scrubbed;
@@ -520,6 +524,37 @@ pub fn removed_login_refusal(name: &str) -> Option<&'static str> {
 /// of unwrapping the refusal type itself.
 pub fn local_refusal_text(error: &anyhow::Error) -> Option<&str> {
     local_refusal::local_refusal_text(error)
+}
+
+/// The code a surface reports when a provider rejects the credential.
+pub use provider_auth::PROVIDER_AUTH_FAILED;
+
+/// Strips the userinfo and query from a provider id before the id is printed,
+/// logged or answered. The binary's CLI output reaches it through this path.
+pub use provider_auth::without_userinfo_and_query;
+
+/// What happened when a provider rejected the credential `error` ends in:
+/// the credential's subject — a redacted provider id or a role phrase such
+/// as `the embedding provider` — and the upstream status, no credential and
+/// no upstream body. `None` for any other failure.
+///
+/// The public door to the `provider_auth` module, for a caller that must
+/// answer this failure differently from a server fault.
+pub fn provider_auth_failure_sentence(error: &anyhow::Error) -> Option<String> {
+    provider_auth::provider_auth_failure(error).map(provider_auth::ProviderAuthError::sentence)
+}
+
+/// The code a surface reports when a provider has no key to send.
+pub use provider_key_missing::PROVIDER_KEY_MISSING;
+
+/// What happened when the provider `error` ends in has no key configured:
+/// the provider id and the setting that supplies it, never a key value.
+/// `None` for any other failure.
+///
+/// The public door to the `provider_key_missing` module, for a caller that
+/// must answer this failure differently from a server fault.
+pub fn provider_key_missing_sentence(error: &anyhow::Error) -> Option<String> {
+    provider_key_missing::provider_key_missing(error).map(|e| e.sentence())
 }
 
 /// The base provider a `<base>-custom:<url>` name is an endpoint of, e.g.
@@ -746,7 +781,10 @@ pub fn refused_credential(name: &str, config_key: Option<&str>) -> Option<&'stat
 /// It names the provider string the operator typed and the variable that fixes
 /// it, so an `anthropic-custom:<url>` is not reported as `anthropic`.
 fn anthropic_missing_credential_error(name: &str) -> anyhow::Error {
-    anyhow::anyhow!("{name}: no credential found — set ANTHROPIC_API_KEY or store a key in config")
+    anyhow::Error::new(provider_key_missing::ProviderKeyMissing::new(
+        name,
+        "ANTHROPIC_API_KEY",
+    ))
 }
 
 /// The provider that refuses every request, for an Anthropic-family credential
@@ -1003,13 +1041,17 @@ fn create_provider_with_url_and_options(
             "Cohere", "https://api.cohere.com/compatibility", key, AuthStyle::Bearer,
         ))),
         "lmstudio" | "lm-studio" => {
+            let base_url = api_url
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("http://localhost:1234/v1");
             let lm_studio_key = key
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .unwrap_or("lm-studio");
             Ok(Box::new(OpenAiCompatibleProvider::new(
                 "LM Studio",
-                "http://localhost:1234/v1",
+                base_url,
                 Some(lm_studio_key),
                 AuthStyle::Bearer,
             )))
@@ -1088,7 +1130,12 @@ fn create_provider_with_url_and_options(
         // A name no factory knows follows from the config file alone, so it is
         // a `ProviderConfigError`: a caller may treat it as fatal.
         _ => Err(ProviderConfigError::UnknownProvider {
-            name: bounded_name(name, MAX_UNKNOWN_PROVIDER_NAME_CHARS),
+            // Userinfo and query come out before the cut. A cut inside a
+            // password would leave text the redactor cannot match.
+            name: bounded_name(
+                &without_userinfo_and_query(name),
+                MAX_UNKNOWN_PROVIDER_NAME_CHARS,
+            ),
             guidance: "Check README for supported providers or run `rantaiclaw onboard --interactive` to reconfigure.\n\
              Tip: Use \"custom:https://your-api.com\" for OpenAI-compatible endpoints.\n\
              Tip: Use \"anthropic-custom:https://your-api.com\" for Anthropic-compatible endpoints."
@@ -1768,33 +1815,6 @@ pub(crate) mod tests {
         );
     }
 
-    struct EnvGuard {
-        key: &'static str,
-        original: Option<String>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: Option<&str>) -> Self {
-            let original = std::env::var(key).ok();
-            match value {
-                Some(next) => std::env::set_var(key, next),
-                None => std::env::remove_var(key),
-            }
-
-            Self { key, original }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            if let Some(original) = self.original.as_deref() {
-                std::env::set_var(self.key, original);
-            } else {
-                std::env::remove_var(self.key);
-            }
-        }
-    }
-
     /// The CRATE-shared env lock, not a module-local one.
     ///
     /// `cargo test --lib` runs every unit test in one process across many
@@ -1814,8 +1834,12 @@ pub(crate) mod tests {
 
     #[test]
     fn resolve_provider_credential_bedrock_uses_internal_credential_path() {
-        let _generic_guard = EnvGuard::set("API_KEY", Some("generic-key"));
-        let _override_guard = EnvGuard::set("OPENROUTER_API_KEY", Some("openrouter-key"));
+        // The credential resolver reads the environment, and another test may
+        // write these keys — so the crate lock is held for the whole read.
+        let _g = env_lock();
+        let _generic_guard = crate::test_env::EnvGuard::set("API_KEY", "generic-key");
+        let _override_guard =
+            crate::test_env::EnvGuard::set("OPENROUTER_API_KEY", "openrouter-key");
 
         assert_eq!(
             resolve_provider_credential("bedrock", Some("explicit")),
@@ -1996,20 +2020,10 @@ pub(crate) mod tests {
         // GOOGLE_API_KEY again. The rig-native migration dropped the gemini arm
         // in resolve_provider_credential, so env-key users hit "no key".
         let _g = crate::test_env::ENV_LOCK.blocking_lock();
-        let prev_g = std::env::var_os("GEMINI_API_KEY");
-        let prev_goog = std::env::var_os("GOOGLE_API_KEY");
-        std::env::remove_var("GOOGLE_API_KEY");
-        std::env::set_var("GEMINI_API_KEY", "AIzaSyTEST-env-key");
+        let _gemini_key = crate::test_env::EnvGuard::set("GEMINI_API_KEY", "AIzaSyTEST-env-key");
+        let _google_key = crate::test_env::EnvGuard::unset("GOOGLE_API_KEY");
         let with_env_ok = create_provider("gemini", None).is_ok();
         let resolved = resolve_provider_credential("gemini", None);
-        match prev_g {
-            Some(v) => std::env::set_var("GEMINI_API_KEY", v),
-            None => std::env::remove_var("GEMINI_API_KEY"),
-        }
-        match prev_goog {
-            Some(v) => std::env::set_var("GOOGLE_API_KEY", v),
-            None => std::env::remove_var("GOOGLE_API_KEY"),
-        }
         assert_eq!(resolved.as_deref(), Some("AIzaSyTEST-env-key"));
         assert!(
             with_env_ok,
@@ -2162,21 +2176,11 @@ pub(crate) mod tests {
         // Plan 025 (diagnostics): doctor/setup must see gemini env + config keys
         // as usable again.
         let _g = crate::test_env::ENV_LOCK.blocking_lock();
-        let prev_g = std::env::var_os("GEMINI_API_KEY");
-        let prev_goog = std::env::var_os("GOOGLE_API_KEY");
-        std::env::remove_var("GEMINI_API_KEY");
-        std::env::remove_var("GOOGLE_API_KEY");
+        let _gemini_key = crate::test_env::EnvGuard::unset("GEMINI_API_KEY");
+        let _google_key = crate::test_env::EnvGuard::unset("GOOGLE_API_KEY");
         assert!(has_usable_credential("gemini", Some("cfg-key")));
-        std::env::set_var("GOOGLE_API_KEY", "AIzaSy-goog");
+        let _google_key_set = crate::test_env::EnvGuard::set("GOOGLE_API_KEY", "AIzaSy-goog");
         let via_env = has_usable_credential("gemini", None);
-        match prev_g {
-            Some(v) => std::env::set_var("GEMINI_API_KEY", v),
-            None => std::env::remove_var("GEMINI_API_KEY"),
-        }
-        match prev_goog {
-            Some(v) => std::env::set_var("GOOGLE_API_KEY", v),
-            None => std::env::remove_var("GOOGLE_API_KEY"),
-        }
         assert!(
             via_env,
             "GOOGLE_API_KEY must count as a usable gemini credential"
@@ -2350,6 +2354,64 @@ pub(crate) mod tests {
         assert!(create_provider("lmstudio", Some("key")).is_ok());
         assert!(create_provider("lm-studio", Some("key")).is_ok());
         assert!(create_provider("lmstudio", None).is_ok());
+    }
+
+    /// With no `api_url` override, LM Studio keeps its default base URL.
+    #[test]
+    fn factory_lmstudio_defaults_to_localhost_1234_without_override() {
+        let provider = create_provider("lmstudio", None).expect("built");
+        let lm_studio = provider
+            .test_as_any()
+            .and_then(|inner| inner.downcast_ref::<OpenAiCompatibleProvider>())
+            .expect("an LM Studio provider");
+        assert_eq!(lm_studio.base_url, "http://localhost:1234/v1");
+    }
+
+    /// An `api_url` override for LM Studio is where its requests go: with
+    /// the base set to the mock's address, the chat request reaches the
+    /// mock with the factory's default credential.
+    #[tokio::test]
+    async fn factory_lmstudio_uses_the_api_url_override() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop"
+                    }]
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let api_url = format!("{}/v1", server.uri());
+        let provider = create_provider_with_url("lmstudio", None, Some(&api_url)).expect("built");
+        let messages = [ChatMessage::user("read it")];
+        let response = provider
+            .chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                },
+                "mock-model",
+                0.0,
+            )
+            .await
+            .expect("the mock answers");
+        assert!(response.text.is_some(), "the mock matched and answered");
+
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 1, "exactly one request reached the mock");
+        let auth = requests[0]
+            .headers
+            .get("authorization")
+            .expect("the Authorization header is sent")
+            .to_str()
+            .expect("header is ascii");
+        assert_eq!(auth, "Bearer lm-studio", "the default credential is sent");
     }
 
     #[test]
@@ -2957,6 +3019,20 @@ pub(crate) mod tests {
         assert!(result.len() <= 203);
     }
 
+    /// A URL that straddles the length limit is redacted before the cut, so
+    /// no prefix of its password survives the truncation.
+    #[test]
+    fn sanitize_redacts_a_url_before_truncating_it() {
+        let input = format!(
+            "{} https://user:secretpassword@host/v1?key=abc tail",
+            "a".repeat(180)
+        );
+        let result = sanitize_api_error(&input);
+        assert!(!result.contains("user:"), "{result}");
+        assert!(!result.contains("secret"), "{result}");
+        assert!(result.len() <= 203);
+    }
+
     #[test]
     fn sanitize_preserves_unicode_boundaries() {
         let input = format!("{} sk-abcdef123", "hello🙂".repeat(80));
@@ -3221,10 +3297,10 @@ pub(crate) mod tests {
     }
 
     /// A fallback with no key anywhere: the chain still builds (the constructor
-    /// accepts a missing key) and the call fails with the existing refusal, so
-    /// the chain reports the same aggregate failure as before.
+    /// accepts a missing key) and the call fails with the missing-key type the
+    /// keyless fallback produced, instead of the aggregate that buried it.
     #[tokio::test]
-    async fn fallback_without_any_key_fails_the_chain_as_before() {
+    async fn fallback_without_any_key_fails_with_the_missing_key_type() {
         let _env = crate::test_env::ENV_LOCK.lock().await;
         let _scrub = crate::test_env::CredentialEnvScrub::new();
         let server = fake_chat_endpoint().await;
@@ -3239,8 +3315,12 @@ pub(crate) mod tests {
             .expect_err("no key anywhere must fail");
 
         assert!(
-            err.to_string().contains("All providers/models failed"),
-            "the chain must report the aggregate failure: {err}"
+            crate::providers::provider_key_missing::provider_key_missing(&err).is_some(),
+            "the chain must report the missing-key type: {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("All providers/models failed"),
+            "the aggregate must not bury the missing key: {err}"
         );
         assert!(
             authorization_headers(&server).await.is_empty(),

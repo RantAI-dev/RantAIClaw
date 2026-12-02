@@ -122,6 +122,82 @@ impl GuestGate {
         "session_search",
     ];
 
+    /// Why each `OWNER_ONLY_TOOLS` entry is owner-only, in plain words —
+    /// the refusal for a tool names its own reason, and a tool added to
+    /// `OWNER_ONLY_TOOLS` without a row here fails the exhaustive reason
+    /// test in this module.
+    pub const OWNER_ONLY_REASONS: &[(&'static str, &'static str)] = &[
+        (
+            "manage_permissions",
+            "it changes who owns the bot",
+        ),
+        (
+            "issue_pairing_code",
+            "it mints a code that can promote its recipient to owner",
+        ),
+        (
+            "delegate",
+            "it runs a sub-agent loop with no guest gate, so every tool it calls bypasses the guest ceiling",
+        ),
+        (
+            "ssh",
+            "it runs arbitrary commands on a remote host",
+        ),
+        (
+            "pty",
+            "it runs arbitrary commands in a live remote terminal session",
+        ),
+        (
+            "proxy_config",
+            "it persists a proxy rewrite of the whole process's outbound traffic",
+        ),
+        (
+            "author_skill",
+            "it adds a persistent skill that changes the agent's instructions on every later turn",
+        ),
+        (
+            "skills_install",
+            "it installs a skill from an outside source that changes the agent's instructions on every later turn",
+        ),
+        (
+            "skills_install_deps",
+            "it runs a package manager to install a skill's dependencies",
+        ),
+        (
+            "cron_add",
+            "it schedules an agent job that later runs with the full toolset and no guest gate",
+        ),
+        (
+            "cron_update",
+            "it changes a scheduled agent job that later runs with the full toolset and no guest gate",
+        ),
+        (
+            "cron_run",
+            "it fires a scheduled agent job immediately",
+        ),
+        (
+            "cron_remove",
+            "it deletes a scheduled job the owner relies on",
+        ),
+        (
+            "browser",
+            "it can overwrite owner files and navigate any site with the owner's credentials",
+        ),
+        (
+            "session_search",
+            "it exposes the owner's private conversations, which guests never get a memory view of",
+        ),
+    ];
+
+    /// The plain-words reason a tool is owner-only, or `None` when the tool
+    /// has no row in [`Self::OWNER_ONLY_REASONS`].
+    fn owner_only_reason(tool: &str) -> Option<&'static str> {
+        Self::OWNER_ONLY_REASONS
+            .iter()
+            .find(|(name, _)| *name == tool)
+            .map(|(_, reason)| *reason)
+    }
+
     /// Whether a guest may invoke `tool` at all. Owner-only tools are always
     /// denied; otherwise the tool must be in the permitted set.
     pub fn tool_permitted(&self, tool: &str) -> bool {
@@ -161,9 +237,10 @@ impl GuestGate {
     /// `Some(reason)` to deny with that message.
     pub fn deny_reason(&self, tool: &str, arguments: &serde_json::Value) -> Option<String> {
         if Self::OWNER_ONLY_TOOLS.contains(&tool) {
+            let why = Self::owner_only_reason(tool).unwrap_or("it is reserved for owners");
             return Some(format!(
                 "The `{tool}` tool is owner-only and cannot be used by non-owner users \
-                 (it changes who owns the bot). An owner must do this. {}",
+                 ({why}). An owner must do this. {}",
                 Self::how_to_become_owner_sentence()
             ));
         }
@@ -217,12 +294,16 @@ impl GuestGate {
     /// One-line trailing sentence every guest denial carries: the real path to
     /// becoming an owner, instead of the misleading "ask an owner to add you to
     /// the allowlist" wording some denials used to give. The channel name is
-    /// not in scope here, so it is left as the literal placeholder the operator
-    /// reads as "the channel they are chatting on".
-    fn how_to_become_owner_sentence() -> &'static str {
-        "To become an owner, ask a current owner to run \
-         `rantaiclaw channels pair --channel <channel>` on the host, \
-         then `/claim <code>` in this chat."
+    /// not in scope here, so the hint names both command forms: the slash form
+    /// every channel except Slack accepts, and the slash-free form Slack can
+    /// actually deliver.
+    fn how_to_become_owner_sentence() -> String {
+        format!(
+            "To become an owner, ask a current owner to run \
+             `rantaiclaw channels pair --channel <channel>` on the host, \
+             then {} in this chat.",
+            crate::channels::pairing::pairing_command_hint("/claim <code>", None)
+        )
     }
 }
 
@@ -475,6 +556,10 @@ mod tests {
                 reason.contains("/claim"),
                 "{tool}: not told how to become an owner: {reason}"
             );
+            assert!(
+                reason.contains("on Slack: `claim <code>`"),
+                "{tool}: Slack cannot send the slash form: {reason}"
+            );
         }
     }
 
@@ -502,6 +587,10 @@ mod tests {
             assert!(
                 reason.contains("/claim"),
                 "{tool}: not told how to become an owner: {reason}"
+            );
+            assert!(
+                reason.contains("on Slack: `claim <code>`"),
+                "{tool}: Slack cannot send the slash form: {reason}"
             );
         }
     }
@@ -535,6 +624,10 @@ mod tests {
                 reason.contains("/claim"),
                 "{tool}: not told how to become an owner: {reason}"
             );
+            assert!(
+                reason.contains("on Slack: `claim <code>`"),
+                "{tool}: Slack cannot send the slash form: {reason}"
+            );
         }
         // Read-only cron tools must remain usable by guests when allowlisted.
         assert!(g.tool_permitted("cron_list"));
@@ -567,6 +660,94 @@ mod tests {
             reason.contains("/claim"),
             "browser denial must name /claim: {reason}"
         );
+    }
+
+    #[test]
+    fn owner_only_refusal_for_cron_add_names_scheduling_not_ownership() {
+        let g = gate();
+        let reason = g
+            .deny_reason("cron_add", &json!({}))
+            .expect("cron_add must be denied for a guest");
+        assert!(
+            reason.contains("schedul"),
+            "cron_add refusal must name scheduling: {reason}"
+        );
+        assert!(
+            !reason.contains("who owns the bot"),
+            "cron_add refusal must not claim ownership change: {reason}"
+        );
+        assert!(reason.contains("owner-only"), "{reason}");
+        assert!(
+            reason.contains("channels pair"),
+            "refusal must still say how to become an owner: {reason}"
+        );
+    }
+
+    #[test]
+    fn owner_only_refusal_for_issue_pairing_code_keeps_ownership_reason() {
+        let g = gate();
+        let reason = g
+            .deny_reason("issue_pairing_code", &json!({}))
+            .expect("issue_pairing_code must be denied for a guest");
+        assert!(
+            reason.contains("promote"),
+            "issue_pairing_code refusal must keep the ownership reason: {reason}"
+        );
+        assert!(reason.contains("owner"), "{reason}");
+        assert!(
+            reason.contains("channels pair"),
+            "refusal must still say how to become an owner: {reason}"
+        );
+    }
+
+    #[test]
+    fn every_owner_only_tool_refusal_states_its_reason() {
+        let g = gate();
+        // One expectation per entry of OWNER_ONLY_TOOLS: the refused text
+        // must carry that tool's own reason in plain words. A tool added to
+        // the list without a reason anywhere fails here, because the
+        // generic text matches no expectation.
+        let expectations: &[(&str, &str)] = &[
+            ("manage_permissions", "who owns the bot"),
+            ("issue_pairing_code", "promote"),
+            ("delegate", "no guest gate"),
+            ("ssh", "remote host"),
+            ("pty", "terminal"),
+            ("proxy_config", "proxy"),
+            ("author_skill", "adds a persistent skill"),
+            ("skills_install", "outside source"),
+            ("skills_install_deps", "package manager"),
+            ("cron_add", "schedules"),
+            ("cron_update", "scheduled agent job"),
+            ("cron_run", "fires"),
+            ("cron_remove", "deletes a scheduled job"),
+            ("browser", "overwrite owner files"),
+            ("session_search", "private conversations"),
+        ];
+        assert_eq!(
+            expectations.len(),
+            GuestGate::OWNER_ONLY_TOOLS.len(),
+            "every owner-only tool must have a reason expectation"
+        );
+        for (tool, expected) in expectations {
+            assert!(
+                GuestGate::OWNER_ONLY_TOOLS.contains(tool),
+                "{tool} must be in OWNER_ONLY_TOOLS"
+            );
+            let reason = g
+                .deny_reason(tool, &json!({}))
+                .unwrap_or_else(|| panic!("{tool} must be denied for a guest"));
+            assert!(
+                reason.contains(expected),
+                "{tool}: refusal must state its reason ({expected:?}): {reason}"
+            );
+            assert!(reason.contains("owner-only"), "{tool}: {reason}");
+            assert!(
+                reason.contains("channels pair"),
+                "{tool}: must say how to become an owner: {reason}"
+            );
+            assert!(!g.tool_permitted(tool), "{tool} must stay owner-only");
+        }
     }
 
     #[test]

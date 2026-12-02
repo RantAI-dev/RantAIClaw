@@ -92,13 +92,14 @@ Notes on `api_url`:
 | Key | Default | Purpose |
 |---|---|---|
 | `backend` | `none` | Observability backend: `none`, `noop`, `log`, `prometheus`, `otel`, `opentelemetry`, or `otlp` |
-| `otel_endpoint` | `http://localhost:4318` | OTLP HTTP endpoint used when backend is `otel` |
+| `otel_endpoint` | `http://localhost:4318` | OTLP HTTP base endpoint used when backend is `otel`. Traces go to `<base>/v1/traces` and metrics to `<base>/v1/metrics`; a value that already ends with the signal path is used as it is |
 | `otel_service_name` | `rantaiclaw` | Service name emitted to OTLP collector |
 
 Notes:
 
 - `backend = "otel"` uses OTLP HTTP export with a blocking exporter client so spans and metrics can be emitted safely from non-Tokio contexts.
 - Alias values `opentelemetry` and `otlp` map to the same OTel backend.
+- The backend is chosen once, when the process starts. A config reload that changes it logs a warning and keeps the running backend. Until the process restarts, `GET /metrics` answers `restart required to enable prometheus` when the file says `prometheus` and the running backend is another one.
 
 Example:
 
@@ -1315,7 +1316,7 @@ The KB subsystem is gated behind the `kb` Cargo feature (enabled in the default 
 
 | Key | Default | Purpose |
 |---|---|---|
-| `enabled` | `false` | Whether the Knowledge Base is active. Off means the agent is not told the KB exists, `/api/v1/kb/*` reports `kb_disabled`, and the console shows an activation screen. Deactivating does **not** clear the keys below — reactivation is one click; deleting a key is a separate, explicit action. Upgrade rule (schema v17→v18): a config that already carries an embedding key (file or `KB_EMBEDDING_API_KEY` env) migrates to `true` |
+| `enabled` | `false` | Whether the Knowledge Base is active. Off means the agent is not told the KB exists, `/api/v1/kb/*` reports `kb_disabled`, and the console shows an activation screen. Deactivating does **not** clear the keys below — reactivation is one click; deleting a key is a separate, explicit action. Upgrade rule (schema v17→v18): a config that already carries an embedding key (file or `KB_EMBEDDING_API_KEY` env) migrates to `true`. A non-empty `KB_EMBEDDING_API_KEY` also turns it on at every load, and the environment wins over the file: `rantaiclaw kb disable` writes `false`, but the knowledge base stays on until the variable is unset |
 | `embedding_api_key` | unset | Bearer for KB document embedding (search/ingest) |
 | `vision_api_key` | unset | Bearer for OCR/vision extraction of PDFs and images; falls back to `embedding_api_key` when unset |
 

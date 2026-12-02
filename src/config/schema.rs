@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use directories::UserDirs;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 #[cfg(unix)]
@@ -55,11 +55,22 @@ const REMOVED_PROXY_SERVICE_KEYS: &[(&str, &str)] = &[(
 )];
 
 static RUNTIME_PROXY_CONFIG: OnceLock<RwLock<ProxyConfig>> = OnceLock::new();
-/// Proxy env vars THIS process authored via `apply_to_process_env`. On a config
-/// reload, `apply_env_overrides` must not mistake a var it wrote itself for a
+/// The value a generic proxy env var held BEFORE this process first wrote it:
+/// the uppercase key and its lowercase spelling. `None` means the operator had
+/// no such variable.
+#[derive(Clone)]
+struct ProxyVarOriginals {
+    uppercase: Option<String>,
+    lowercase: Option<String>,
+}
+/// Proxy env vars THIS process authored via `apply_to_process_env`, with the
+/// value each held before this process wrote it. On a config reload,
+/// `apply_env_overrides` must not mistake a var it wrote itself for a
 /// user-supplied proxy signal — re-reading the `HTTP_PROXY` it had just written
-/// flipped a `[proxy] enabled = false` config back to `true` every reload.
-static PROXY_AUTHORED_VARS: OnceLock<RwLock<HashSet<&'static str>>> = OnceLock::new();
+/// flipped a `[proxy] enabled = false` config back to `true` every reload — and
+/// a clear must give the operator's own variable back instead of removing it.
+static PROXY_AUTHORED_VARS: OnceLock<RwLock<HashMap<&'static str, ProxyVarOriginals>>> =
+    OnceLock::new();
 static RUNTIME_PROXY_CLIENT_CACHE: OnceLock<RwLock<HashMap<String, reqwest::Client>>> =
     OnceLock::new();
 
@@ -1472,11 +1483,21 @@ impl ProxyConfig {
     /// the new proxies.
     pub fn apply_to_process_env(&self) {
         for (key, value) in self.process_env_assignments() {
+            // Track what we are about to write so a reload does not read it back
+            // as a user proxy signal, and so `clear_authored_process_env` can
+            // undo our own writes without touching a user's HTTP_PROXY. This
+            // runs BEFORE the write, so what the variable holds at this point is
+            // the operator's own value — the one a later reload reads as their
+            // signal, and the one a clear gives back. That undo is guaranteed
+            // only for a key we write a value to: a removal write captures
+            // nothing, so an operator who set only the lowercase spelling sees
+            // that spelling removed here and it is not restored later.
+            if value.is_some() {
+                capture_proxy_var_original(key);
+            } else {
+                forget_proxy_var_original(key);
+            }
             set_proxy_env_pair(key, value.as_deref());
-            // Track which vars we wrote so a reload does not read them back as a
-            // user proxy signal, and so `clear_authored_process_env` can undo
-            // exactly our own writes without touching a user's HTTP_PROXY.
-            mark_proxy_var_authored(key, value.is_some());
         }
     }
 
@@ -1485,15 +1506,15 @@ impl ProxyConfig {
     /// moves away from `Environment`, so a disabled proxy stops proxying without
     /// wiping a proxy var the operator set in their own shell.
     pub fn clear_authored_process_env() {
-        let authored: Vec<&'static str> = {
+        let authored: Vec<(&'static str, ProxyVarOriginals)> = {
             let lock = proxy_authored_vars();
             let mut guard = lock
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.drain().collect()
         };
-        for key in authored {
-            clear_proxy_env_pair(key);
+        for (key, originals) in authored {
+            restore_proxy_env_pair(key, &originals);
         }
     }
 
@@ -1522,7 +1543,9 @@ impl ProxyConfig {
     pub fn clear_process_env() {
         for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
             clear_proxy_env_pair(key);
-            mark_proxy_var_authored(key, false);
+            // The operator asked for these variables to be gone: forget what
+            // they held, so a later clear does not put them back.
+            forget_proxy_var_original(key);
         }
     }
 
@@ -1638,21 +1661,53 @@ fn clear_proxy_env_pair(key: &str) {
     std::env::remove_var(key.to_ascii_lowercase());
 }
 
-fn proxy_authored_vars() -> &'static RwLock<HashSet<&'static str>> {
-    PROXY_AUTHORED_VARS.get_or_init(|| RwLock::new(HashSet::new()))
+/// Put back what the generic proxy env vars held before this process wrote
+/// them: the operator's own value, or nothing at all when they had none.
+fn restore_proxy_env_pair(key: &str, originals: &ProxyVarOriginals) {
+    match &originals.uppercase {
+        Some(value) => std::env::set_var(key, value),
+        None => std::env::remove_var(key),
+    }
+    let lowercase_key = key.to_ascii_lowercase();
+    match &originals.lowercase {
+        Some(value) => std::env::set_var(&lowercase_key, value),
+        None => std::env::remove_var(&lowercase_key),
+    }
 }
 
-/// Record (or clear) that this process authored the proxy env var `key`.
-fn mark_proxy_var_authored(key: &'static str, authored: bool) {
+fn proxy_authored_vars() -> &'static RwLock<HashMap<&'static str, ProxyVarOriginals>> {
+    PROXY_AUTHORED_VARS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Remember what the generic proxy env var `key` held before this process
+/// first wrote it.
+///
+/// Called BEFORE the write, so the value the variable holds at that moment is
+/// the operator's own. That value is what a later reload reads as their proxy
+/// signal and what a clear restores. The first capture wins: a later write
+/// must not replace the operator's original with the value this process wrote.
+fn capture_proxy_var_original(key: &'static str) {
     let lock = proxy_authored_vars();
     let mut guard = lock
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if authored {
-        guard.insert(key);
-    } else {
-        guard.remove(key);
-    }
+    let lowercase_key = key.to_ascii_lowercase();
+    guard.entry(key).or_insert_with(|| ProxyVarOriginals {
+        uppercase: std::env::var(key).ok(),
+        lowercase: std::env::var(&lowercase_key).ok(),
+    });
+}
+
+/// Forget what the generic proxy env var held before this process wrote it.
+///
+/// The operator asked for the variable to be gone, so a later clear must not
+/// put it back.
+fn forget_proxy_var_original(key: &str) {
+    let lock = proxy_authored_vars();
+    let mut guard = lock
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.remove(key);
 }
 
 /// Whether the generic proxy env var `key` currently holds a value THIS process
@@ -1660,19 +1715,33 @@ fn mark_proxy_var_authored(key: &'static str, authored: bool) {
 fn proxy_var_was_authored(key: &str) -> bool {
     proxy_authored_vars()
         .read()
-        .map(|set| set.contains(key))
+        .map(|map| map.contains_key(key))
         .unwrap_or(false)
 }
 
-/// Read a proxy URL from the explicit `RANTAICLAW_*` var, else the generic var —
-/// but skip the generic var when we authored it ourselves, so a self-written
-/// value cannot be mistaken for a user signal that resurrects a disabled proxy.
-fn read_user_proxy_var(explicit: &str, generic: &'static str) -> Option<String> {
+/// The value the operator's shell held for the generic proxy env var `key`
+/// before this process first wrote it. `None` when the operator had no such
+/// variable. Only meaningful for a key this process authored.
+fn proxy_var_original(key: &str) -> Option<String> {
+    proxy_authored_vars().read().ok().and_then(|map| {
+        map.get(key)
+            .and_then(|originals| originals.uppercase.clone())
+    })
+}
+
+/// Read a proxy URL from the explicit `RANTAICLAW_*` var, else the generic var.
+///
+/// The generic var is read as the OPERATOR's value: when this process authored
+/// the key, what is in the environment now is the process's own write, so the
+/// remembered original is the user's signal. That keeps a self-written value
+/// from resurrecting a disabled proxy, and keeps a reload from reading the
+/// operator's own variable as ours and clearing it away.
+fn read_user_proxy_var(explicit: &str, generic: &str) -> Option<String> {
     if let Ok(value) = std::env::var(explicit) {
         return Some(value);
     }
     if proxy_var_was_authored(generic) {
-        return None;
+        return proxy_var_original(generic);
     }
     std::env::var(generic).ok()
 }
@@ -2449,7 +2518,7 @@ pub struct ClassificationRule {
 pub struct HeartbeatConfig {
     /// Enable periodic heartbeat pings. Default: `false`.
     pub enabled: bool,
-    /// Interval in minutes between heartbeat pings. Default: `30`.
+    /// Interval in minutes between heartbeat pings. Values below 5 are raised to 5. Default: `30`.
     pub interval_minutes: u32,
 }
 
@@ -2459,6 +2528,32 @@ impl Default for HeartbeatConfig {
             enabled: false,
             interval_minutes: 30,
         }
+    }
+}
+
+impl HeartbeatConfig {
+    /// Shortest interval the runtime honours, in minutes. A smaller
+    /// `interval_minutes` is raised to this value.
+    pub const MIN_INTERVAL_MINUTES: u32 = 5;
+
+    /// The interval in effect: `interval_minutes`, raised to the minimum.
+    #[must_use]
+    pub fn effective_interval_minutes(&self) -> u32 {
+        self.interval_minutes.max(Self::MIN_INTERVAL_MINUTES)
+    }
+
+    /// The startup warning for a configured interval the runtime raises, or
+    /// `None` when the configured value is used as is.
+    #[must_use]
+    pub fn interval_clamp_warning(&self) -> Option<String> {
+        let effective = self.effective_interval_minutes();
+        (effective != self.interval_minutes).then(|| {
+            format!(
+                "heartbeat.interval_minutes = {} is below the minimum of {}; using {effective} minutes",
+                self.interval_minutes,
+                Self::MIN_INTERVAL_MINUTES
+            )
+        })
     }
 }
 
@@ -2622,7 +2717,7 @@ pub struct ChannelsConfig {
     pub slack: Option<SlackConfig>,
     /// Mattermost bot channel configuration. Support: **under development**. Verification: **not yet verified**.
     pub mattermost: Option<MattermostConfig>,
-    /// Webhook channel configuration. Support: **under development**. Verification: **not yet verified**.
+    /// Webhook channel configuration. Support: **served by the gateway**. Verification: **not yet verified**.
     pub webhook: Option<WebhookConfig>,
     /// iMessage channel configuration (macOS only). Support: **under development**. Verification: **not yet verified**.
     pub imessage: Option<IMessageConfig>,
@@ -5338,10 +5433,11 @@ impl Config {
             self.proxy.enabled = enabled;
         }
 
-        // Proxy URLs: RANTAICLAW_* wins, then generic *PROXY vars — but never a
-        // generic var we authored ourselves (see `read_user_proxy_var`), so the
-        // proxy env we wrote last apply cannot be read back as a user signal and
-        // resurrect a disabled proxy.
+        // Proxy URLs: RANTAICLAW_* wins, then generic *PROXY vars — but a generic
+        // var we authored ourselves is read as the operator's original value
+        // (see `read_user_proxy_var`), so the proxy env we wrote last apply
+        // cannot be read back as a user signal and resurrect a disabled proxy,
+        // and the operator's own variable is not mistaken for ours.
         let mut proxy_url_overridden = false;
         if let Some(proxy_url) = read_user_proxy_var("RANTAICLAW_HTTP_PROXY", "HTTP_PROXY") {
             self.proxy.http_proxy = normalize_proxy_url_option(Some(&proxy_url));
@@ -6688,15 +6784,16 @@ mod tests {
     }
 
     /// Everything the unknown-key warner logged for `toml_src`.
-    fn unknown_key_log(toml_src: &str) -> String {
+    async fn unknown_key_log(toml_src: &str) -> String {
         let raw: toml::Value = toml::from_str(toml_src).expect("fixture parses");
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         warn_on_unknown_config_keys(&raw, Path::new("/tmp/config.toml"));
         logs.contents()
     }
 
-    fn assert_no_unknown_key_warning(toml_src: &str) {
-        let log = unknown_key_log(toml_src);
+    async fn assert_no_unknown_key_warning(toml_src: &str) {
+        let log = unknown_key_log(toml_src).await;
         assert!(
             !log.contains("unknown config key"),
             "expected no warning for:\n{toml_src}\ngot:\n{log}"
@@ -6705,13 +6802,13 @@ mod tests {
 
     #[test]
     async fn unknown_key_warning_names_the_full_path_of_a_nested_key() {
-        let log = unknown_key_log("[knowledge]\nretention_days = 30\n");
+        let log = unknown_key_log("[knowledge]\nretention_days = 30\n").await;
         assert!(
             log.contains("unknown config key `knowledge.retention_days`"),
             "got: {log}"
         );
 
-        let log = unknown_key_log("[gateway]\nfoo = 1\n");
+        let log = unknown_key_log("[gateway]\nfoo = 1\n").await;
         assert!(
             log.contains("unknown config key `gateway.foo`"),
             "got: {log}"
@@ -6720,7 +6817,7 @@ mod tests {
 
     #[test]
     async fn unknown_key_warning_suggests_a_sibling_at_the_same_depth() {
-        let log = unknown_key_log("[gateway]\nreqire_pairing = true\n");
+        let log = unknown_key_log("[gateway]\nreqire_pairing = true\n").await;
         assert!(
             log.contains("unknown config key `gateway.reqire_pairing`")
                 && log.contains("did you mean `require_pairing`?"),
@@ -6730,13 +6827,13 @@ mod tests {
 
     #[test]
     async fn unknown_key_warning_still_names_a_top_level_key_without_a_prefix() {
-        let log = unknown_key_log("[security.audit]\nenabled = true\n");
+        let log = unknown_key_log("[security.audit]\nenabled = true\n").await;
         assert!(log.contains("unknown config key `security`"), "got: {log}");
     }
 
     #[test]
     async fn unknown_key_warning_reaches_a_key_below_two_nested_tables() {
-        let log = unknown_key_log("[browser.computer_use]\nendpoinnt = \"x\"\n");
+        let log = unknown_key_log("[browser.computer_use]\nendpoinnt = \"x\"\n").await;
         assert!(
             log.contains("unknown config key `browser.computer_use.endpoinnt`"),
             "got: {log}"
@@ -6747,8 +6844,9 @@ mod tests {
     async fn unknown_key_warning_is_silent_for_a_known_channel_entry_and_names_a_typo_in_it() {
         assert_no_unknown_key_warning(
             "[channels_config.telegram]\nbot_token = \"t\"\nallowed_users = [\"u\"]\n",
-        );
-        let log = unknown_key_log("[channels_config.telegram]\nbot_tokn = \"t\"\n");
+        )
+        .await;
+        let log = unknown_key_log("[channels_config.telegram]\nbot_tokn = \"t\"\n").await;
         assert!(
             log.contains("unknown config key `channels_config.telegram.bot_tokn`"),
             "got: {log}"
@@ -6760,12 +6858,13 @@ mod tests {
         assert_no_unknown_key_warning(
             "[mcp_servers.anything]\ncommand = \"npx\"\nargs = [\"-y\"]\n\n\
              [mcp_servers.anything.env]\nANY_ENV_NAME = \"v\"\n",
-        );
+        )
+        .await;
     }
 
     #[test]
     async fn unknown_key_warning_names_a_typo_inside_an_mcp_server_entry() {
-        let log = unknown_key_log("[mcp_servers.foo]\ncommnad = \"x\"\n");
+        let log = unknown_key_log("[mcp_servers.foo]\ncommnad = \"x\"\n").await;
         assert!(
             log.contains("unknown config key `mcp_servers.foo.commnad`"),
             "got: {log}"
@@ -6786,16 +6885,18 @@ mod tests {
         // all — so the shape is proven to load before the warning is checked.
         let src = "[reliability.model_fallbacks]\n\"some/model\" = [\"other/model\"]\n";
         toml::from_str::<Config>(src).expect("the fixture is a config that loads");
-        assert_no_unknown_key_warning(src);
+        assert_no_unknown_key_warning(src).await;
     }
 
     #[test]
     async fn unknown_key_warning_walks_every_element_of_a_query_classification_rule_array() {
         assert_no_unknown_key_warning(
             "[[query_classification.rules]]\nhint = \"fast\"\nkeywords = [\"hi\"]\n",
-        );
+        )
+        .await;
         let log =
-            unknown_key_log("[[query_classification.rules]]\nhint = \"fast\"\nkwrods = [\"hi\"]\n");
+            unknown_key_log("[[query_classification.rules]]\nhint = \"fast\"\nkwrods = [\"hi\"]\n")
+                .await;
         assert!(
             log.contains("unknown config key `query_classification.rules[0].kwrods`"),
             "got: {log}"
@@ -6806,13 +6907,15 @@ mod tests {
     async fn unknown_key_warning_is_silent_for_provider_names_in_provider_api_keys() {
         assert_no_unknown_key_warning(
             "[provider_api_keys]\nsome-provider = \"k\"\nother = \"k\"\n",
-        );
+        )
+        .await;
     }
 
     #[test]
     async fn unknown_key_warning_is_silent_for_delegate_agent_names() {
-        assert_no_unknown_key_warning("[agents.researcher]\nprovider = \"p\"\nmodel = \"m\"\n");
-        let log = unknown_key_log("[agents.researcher]\nprovidr = \"p\"\n");
+        assert_no_unknown_key_warning("[agents.researcher]\nprovider = \"p\"\nmodel = \"m\"\n")
+            .await;
+        let log = unknown_key_log("[agents.researcher]\nprovidr = \"p\"\n").await;
         assert!(
             log.contains("unknown config key `agents.researcher.providr`"),
             "got: {log}"
@@ -6823,14 +6926,16 @@ mod tests {
     async fn unknown_key_warning_is_silent_for_gateway_agent_names() {
         assert_no_unknown_key_warning(
             "[gateway_agents.persona_a]\nprovider = \"p\"\nmodel = \"m\"\n",
-        );
+        )
+        .await;
     }
 
     #[test]
     async fn unknown_key_warning_is_silent_for_model_names_in_cost_prices() {
         assert_no_unknown_key_warning(
             "[cost.prices.\"some/model\"]\ninput_per_million = 1.0\noutput_per_million = 2.0\n",
-        );
+        )
+        .await;
     }
 
     #[test]
@@ -6840,8 +6945,9 @@ mod tests {
              [skills.entries.my-skill.env]\nANY_NAME = \"v\"\n\n\
              [skills.entries.my-skill.config]\nanything = 1\n\n\
              [skills.entries.my-skill.config.nested]\nalso_anything = \"x\"\n",
-        );
-        let log = unknown_key_log("[skills.entries.my-skill]\nenabld = true\n");
+        )
+        .await;
+        let log = unknown_key_log("[skills.entries.my-skill]\nenabld = true\n").await;
         assert!(
             log.contains("unknown config key `skills.entries.my-skill.enabld`"),
             "got: {log}"
@@ -6853,10 +6959,12 @@ mod tests {
         assert_no_unknown_key_warning(
             "[[model_routes]]\nhint = \"fast\"\nprovider = \"p\"\nmodel = \"m\"\n\n\
              [[embedding_routes]]\nhint = \"e\"\nprovider = \"p\"\nmodel = \"m\"\n",
-        );
+        )
+        .await;
         let log = unknown_key_log(
             "[[model_routes]]\nhint = \"a\"\n\n[[model_routes]]\nhint = \"b\"\nmodle = \"m\"\n",
-        );
+        )
+        .await;
         assert!(
             log.contains("unknown config key `model_routes[1].modle`"),
             "got: {log}"
@@ -6865,7 +6973,7 @@ mod tests {
             !log.contains("model_routes[0]"),
             "the first element is valid, got: {log}"
         );
-        let log = unknown_key_log("[[embedding_routes]]\ndimensoins = 3\n");
+        let log = unknown_key_log("[[embedding_routes]]\ndimensoins = 3\n").await;
         assert!(
             log.contains("unknown config key `embedding_routes[0].dimensoins`"),
             "got: {log}"
@@ -6878,6 +6986,7 @@ mod tests {
         // writes, at every depth, must be recognised.
         let raw =
             toml::Value::try_from(Config::default()).expect("default config serializes to toml");
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         warn_on_unknown_config_keys(&raw, Path::new("/tmp/config.toml"));
         let log = logs.contents();
@@ -6888,7 +6997,7 @@ mod tests {
     /// does not express aliases, so the walker must accept it by name.
     #[test]
     async fn unknown_key_warning_is_silent_for_the_composio_enable_alias() {
-        assert_no_unknown_key_warning("[composio]\nenable = true\n");
+        assert_no_unknown_key_warning("[composio]\nenable = true\n").await;
     }
 
     /// `[channels_config.email] poll_interval_secs` is a serde alias of
@@ -6897,7 +7006,7 @@ mod tests {
     /// name must not be warned about.
     #[test]
     async fn unknown_key_warning_is_silent_for_the_email_poll_interval_alias() {
-        assert_no_unknown_key_warning("[channels_config.email]\npoll_interval_secs = 60\n");
+        assert_no_unknown_key_warning("[channels_config.email]\npoll_interval_secs = 60\n").await;
     }
 
     /// Every `#[serde(alias = ...)]` on a type that sits at a config path is
@@ -7068,7 +7177,7 @@ mod tests {
                 }
                 (path, alias) => panic!("no fixture for the serde alias `{alias}` at `{path}`"),
             };
-            let log = unknown_key_log(fixture);
+            let log = unknown_key_log(fixture).await;
             assert!(
                 !log.contains("unknown config key"),
                 "serde alias `{alias}` at `{path}` is warned about: {log}"
@@ -9056,14 +9165,29 @@ level = "full"
 
     // ── Environment variable overrides (Docker support) ─────────
 
-    async fn env_override_lock() -> MutexGuard<'static, ()> {
+    /// The locks a config test that reads the environment holds: the
+    /// crate-wide environment lock first, then the proxy-state lock.
+    ///
+    /// The proxy lock comes **second**, and both locks are taken in the same
+    /// order everywhere in the crate, because `apply_env_overrides` ends in
+    /// `set_runtime_proxy_config`, which **empties** the process-global proxy
+    /// client cache. A test that asserts on that cache must not run beside a
+    /// test that reloads a config. See `crate::test_proxy`.
+    async fn env_override_lock() -> (MutexGuard<'static, ()>, MutexGuard<'static, ()>) {
         // Shared with every other config-resolution-env test in the crate;
         // per-module locks don't serialize across modules. See `crate::test_env`.
-        crate::test_env::ENV_LOCK.lock().await
+        let env = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
+        (env, proxy_state)
     }
 
-    fn clear_proxy_env_test_vars() {
-        for key in [
+    /// Unset every proxy variable a test must not inherit from the developer's
+    /// own shell, and give the previous value back when the returned guards
+    /// drop — so a test that panics does not leave the operator's proxy
+    /// variables cleared for the next one.
+    fn clear_proxy_env_test_vars() -> Vec<crate::test_env::EnvGuard> {
+        [
             "RANTAICLAW_PROXY_ENABLED",
             "RANTAICLAW_HTTP_PROXY",
             "RANTAICLAW_HTTPS_PROXY",
@@ -9079,9 +9203,10 @@ level = "full"
             "https_proxy",
             "all_proxy",
             "no_proxy",
-        ] {
-            std::env::remove_var(key);
-        }
+        ]
+        .into_iter()
+        .map(crate::test_env::EnvGuard::unset)
+        .collect()
     }
 
     // ── Env overrides must not be persisted by save() ───────────
@@ -9246,8 +9371,8 @@ level = "full"
     #[test]
     async fn disabled_proxy_stays_disabled_across_reload() {
         let _env_guard = env_override_lock().await;
-        clear_proxy_env_test_vars();
         ProxyConfig::clear_authored_process_env();
+        let _proxy_env = clear_proxy_env_test_vars();
 
         // 1. An enabled proxy applies its URL to the process env (authoring
         //    HTTP_PROXY) so requests are proxied.
@@ -9275,7 +9400,184 @@ level = "full"
             "the proxy env we authored is cleared on disable"
         );
 
-        clear_proxy_env_test_vars();
+        ProxyConfig::clear_authored_process_env();
+    }
+
+    /// A reload must not take the operator's own proxy variable with it.
+    ///
+    /// The operator's shell sets `HTTP_PROXY`; the process writes it back and
+    /// remembers the key as its own. The next load in the same process (the
+    /// daemon's hot reload, the cron reload, the console config write, the TUI
+    /// reload) must still read the OPERATOR's value: the variable the process
+    /// wrote back holds the same string, and reading it as "ours" is what made
+    /// the proxy fall back to the file's `enabled = false` and then removed the
+    /// operator's variable from the process environment.
+    #[test]
+    async fn an_operator_proxy_variable_survives_a_second_load() {
+        let _env_guard = env_override_lock().await;
+        // Forget what an earlier test authored (which gives its value back),
+        // then clear the variables themselves.
+        ProxyConfig::clear_authored_process_env();
+        let _proxy_env = clear_proxy_env_test_vars();
+
+        let _g_http_proxy =
+            crate::test_env::EnvGuard::set("HTTP_PROXY", "http://operator-proxy.invalid:8080");
+
+        // The file says the proxy is off; the environment scope is what lets
+        // the process publish it to the process environment at all.
+        let mut config = Config::default();
+        config.proxy.scope = ProxyScope::Environment;
+        config.apply_env_overrides();
+        assert!(
+            config.proxy.enabled,
+            "the operator's HTTP_PROXY is a proxy signal and turns the proxy on"
+        );
+
+        // A reload reads the file again and re-applies the environment, so it
+        // starts from the file's `enabled = false`.
+        let mut reloaded = Config::default();
+        reloaded.proxy.scope = ProxyScope::Environment;
+        reloaded.apply_env_overrides();
+        assert!(
+            reloaded.proxy.enabled,
+            "a reload must still read the operator's proxy signal"
+        );
+        assert_eq!(
+            std::env::var("HTTP_PROXY").as_deref(),
+            Ok("http://operator-proxy.invalid:8080"),
+            "a reload must not remove the operator's own HTTP_PROXY"
+        );
+
+        ProxyConfig::clear_authored_process_env();
+    }
+
+    /// Clearing the proxy gives the operator's variable back instead of
+    /// removing it: the process owns only what it wrote.
+    #[test]
+    async fn clearing_a_proxy_restores_the_operator_variable() {
+        let _env_guard = env_override_lock().await;
+        ProxyConfig::clear_authored_process_env();
+        let _proxy_env = clear_proxy_env_test_vars();
+
+        let _g_http_proxy =
+            crate::test_env::EnvGuard::set("HTTP_PROXY", "http://operator-proxy.invalid:8080");
+        // The operator's other spelling, with a value of its own: the pair is
+        // restored per spelling, not per key.
+        let _g_http_proxy_lower = crate::test_env::EnvGuard::set(
+            "http_proxy",
+            "http://operator-proxy-lowercase.invalid:8080",
+        );
+
+        let mut config = Config::default();
+        config.proxy.scope = ProxyScope::Environment;
+        config.apply_env_overrides();
+        assert!(
+            config.proxy.enabled,
+            "a proxy URL from the operator's environment enables the proxy"
+        );
+
+        // The operator disables the proxy explicitly. The explicit flag keeps
+        // `enabled` false even though a proxy URL was read.
+        let _g_disabled = crate::test_env::EnvGuard::set("RANTAICLAW_PROXY_ENABLED", "false");
+        let mut reloaded = Config::default();
+        reloaded.proxy.scope = ProxyScope::Environment;
+        reloaded.apply_env_overrides();
+        assert!(
+            !reloaded.proxy.enabled,
+            "the explicit flag disables the proxy"
+        );
+        assert_eq!(
+            std::env::var("HTTP_PROXY").as_deref(),
+            Ok("http://operator-proxy.invalid:8080"),
+            "the operator's HTTP_PROXY must be back, not removed"
+        );
+        assert_eq!(
+            std::env::var("http_proxy").as_deref(),
+            Ok("http://operator-proxy-lowercase.invalid:8080"),
+            "the operator's http_proxy must be back, not removed"
+        );
+
+        ProxyConfig::clear_authored_process_env();
+    }
+
+    /// The regression the bookkeeping was added for: a value THIS process wrote,
+    /// over an operator who had set nothing, never turns a disabled proxy back
+    /// on, and the variable the process authored goes away again.
+    #[test]
+    async fn a_proxy_the_process_authored_is_still_cleared() {
+        let _env_guard = env_override_lock().await;
+        ProxyConfig::clear_authored_process_env();
+        let _proxy_env = clear_proxy_env_test_vars();
+
+        // No operator variable: the process authors HTTP_PROXY itself.
+        let mut config = Config::default();
+        config.proxy.enabled = true;
+        config.proxy.scope = ProxyScope::Environment;
+        config.proxy.http_proxy = Some("http://proxy.invalid:8080".into());
+        config.apply_env_overrides();
+        assert_eq!(
+            std::env::var("HTTP_PROXY").as_deref(),
+            Ok("http://proxy.invalid:8080"),
+            "the enabled proxy writes HTTP_PROXY"
+        );
+
+        // The operator disables the proxy: the variable this process authored
+        // goes away, and the proxy does not come back on its own.
+        let mut reloaded = Config::default();
+        reloaded.proxy.scope = ProxyScope::Environment;
+        reloaded.apply_env_overrides();
+        assert!(
+            !reloaded.proxy.enabled,
+            "a proxy this process authored must not resurrect itself on reload"
+        );
+        assert!(
+            std::env::var("HTTP_PROXY").is_err(),
+            "the proxy env this process authored is cleared on disable"
+        );
+        assert!(
+            std::env::var("http_proxy").is_err(),
+            "the lowercase spelling this process authored is cleared too"
+        );
+
+        ProxyConfig::clear_authored_process_env();
+    }
+
+    /// The explicit `RANTAICLAW_*` variable still wins — over the generic one
+    /// and over the operator's value the process remembered.
+    #[test]
+    async fn the_explicit_rantaiclaw_proxy_variable_still_wins() {
+        let _env_guard = env_override_lock().await;
+        ProxyConfig::clear_authored_process_env();
+        let _proxy_env = clear_proxy_env_test_vars();
+
+        let _g_explicit = crate::test_env::EnvGuard::set(
+            "RANTAICLAW_HTTP_PROXY",
+            "http://explicit-proxy.invalid:8080",
+        );
+        let _g_generic =
+            crate::test_env::EnvGuard::set("HTTP_PROXY", "http://generic-proxy.invalid:8080");
+
+        let mut config = Config::default();
+        config.proxy.scope = ProxyScope::Environment;
+        config.apply_env_overrides();
+        assert_eq!(
+            config.proxy.http_proxy.as_deref(),
+            Some("http://explicit-proxy.invalid:8080"),
+            "the explicit RANTAICLAW_HTTP_PROXY wins over the generic HTTP_PROXY"
+        );
+
+        // A reload: the process has authored HTTP_PROXY by now, so what the
+        // bookkeeping remembers is the operator's original (the generic value).
+        // The explicit variable still wins over it.
+        let mut reloaded = Config::default();
+        reloaded.proxy.scope = ProxyScope::Environment;
+        reloaded.apply_env_overrides();
+        assert_eq!(
+            reloaded.proxy.http_proxy.as_deref(),
+            Some("http://explicit-proxy.invalid:8080"),
+            "the explicit RANTAICLAW_HTTP_PROXY still wins after a reload"
+        );
+
         ProxyConfig::clear_authored_process_env();
     }
 
@@ -10249,7 +10551,7 @@ level = "full"
 
     /// Recursive copy helper for the cross-root tests. The snapshot-restore
     /// variant of the cross-root case lives in
-    /// `tests/cross_root_marker.rs`; it needs `lifecycle::update_snapshot`,
+    /// `tests/it/cross_root_marker.rs`; it needs `lifecycle::update_snapshot`,
     /// which this lib-internal test module cannot reach from both
     /// `cargo test --lib` and the bin's test build.
     async fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -11056,7 +11358,7 @@ default_model = "legacy-model"
     async fn env_override_temperature_out_of_range_ignored() {
         let _env_guard = env_override_lock().await;
         // Clean up any leftover env vars from other tests
-        std::env::remove_var("RANTAICLAW_TEMPERATURE");
+        let _g_temperature_clear = crate::test_env::EnvGuard::unset("RANTAICLAW_TEMPERATURE");
 
         let mut config = Config::default();
         let original_temp = config.default_temperature;
@@ -11114,11 +11416,12 @@ default_model = "legacy-model"
         let _env_guard = env_override_lock().await;
         let mut config = Config::default();
 
-        std::env::set_var("WEB_SEARCH_ENABLED", "false");
-        std::env::set_var("WEB_SEARCH_PROVIDER", "brave");
-        std::env::set_var("WEB_SEARCH_MAX_RESULTS", "7");
-        std::env::set_var("WEB_SEARCH_TIMEOUT_SECS", "20");
-        std::env::set_var("BRAVE_API_KEY", "brave-test-key");
+        let _g_web_search_enabled = crate::test_env::EnvGuard::set("WEB_SEARCH_ENABLED", "false");
+        let _g_web_search_provider = crate::test_env::EnvGuard::set("WEB_SEARCH_PROVIDER", "brave");
+        let _g_web_search_max_results =
+            crate::test_env::EnvGuard::set("WEB_SEARCH_MAX_RESULTS", "7");
+        let _g_web_search_timeout = crate::test_env::EnvGuard::set("WEB_SEARCH_TIMEOUT_SECS", "20");
+        let _g_brave_api_key = crate::test_env::EnvGuard::set("BRAVE_API_KEY", "brave-test-key");
 
         config.apply_env_overrides();
 
@@ -11130,12 +11433,6 @@ default_model = "legacy-model"
             config.web_search.brave_api_key.as_deref(),
             Some("brave-test-key")
         );
-
-        std::env::remove_var("WEB_SEARCH_ENABLED");
-        std::env::remove_var("WEB_SEARCH_PROVIDER");
-        std::env::remove_var("WEB_SEARCH_MAX_RESULTS");
-        std::env::remove_var("WEB_SEARCH_TIMEOUT_SECS");
-        std::env::remove_var("BRAVE_API_KEY");
     }
 
     #[test]
@@ -11176,6 +11473,7 @@ default_model = "legacy-model"
     /// and why.
     #[tokio::test]
     async fn a_removed_provider_proxy_key_still_loads_with_a_warning() {
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (buffer, _guard) = capture_logs();
         let proxy = ProxyConfig {
             enabled: true,
@@ -11199,16 +11497,17 @@ default_model = "legacy-model"
     #[test]
     async fn env_override_proxy_scope_services() {
         let _env_guard = env_override_lock().await;
-        clear_proxy_env_test_vars();
+        let _proxy_env = clear_proxy_env_test_vars();
 
         let mut config = Config::default();
-        std::env::set_var("RANTAICLAW_PROXY_ENABLED", "true");
-        std::env::set_var("RANTAICLAW_HTTP_PROXY", "http://127.0.0.1:7890");
-        std::env::set_var(
+        let _g_proxy_enabled = crate::test_env::EnvGuard::set("RANTAICLAW_PROXY_ENABLED", "true");
+        let _g_http_proxy =
+            crate::test_env::EnvGuard::set("RANTAICLAW_HTTP_PROXY", "http://127.0.0.1:7890");
+        let _g_proxy_services = crate::test_env::EnvGuard::set(
             "RANTAICLAW_PROXY_SERVICES",
             "provider.openai, tool.http_request",
         );
-        std::env::set_var("RANTAICLAW_PROXY_SCOPE", "services");
+        let _g_proxy_scope = crate::test_env::EnvGuard::set("RANTAICLAW_PROXY_SCOPE", "services");
 
         config.apply_env_overrides();
 
@@ -11221,8 +11520,6 @@ default_model = "legacy-model"
         assert!(config.proxy.should_apply_to_service("provider.openai"));
         assert!(config.proxy.should_apply_to_service("tool.http_request"));
         assert!(!config.proxy.should_apply_to_service("provider.anthropic"));
-
-        clear_proxy_env_test_vars();
     }
 
     /// `NO_PROXY` must be published before the proxies it exempts from.
@@ -11273,14 +11570,18 @@ default_model = "legacy-model"
     #[test]
     async fn env_override_proxy_scope_environment_applies_process_env() {
         let _env_guard = env_override_lock().await;
-        clear_proxy_env_test_vars();
+        let _proxy_env = clear_proxy_env_test_vars();
 
         let mut config = Config::default();
-        std::env::set_var("RANTAICLAW_PROXY_ENABLED", "true");
-        std::env::set_var("RANTAICLAW_PROXY_SCOPE", "environment");
-        std::env::set_var("RANTAICLAW_HTTP_PROXY", "http://127.0.0.1:7890");
-        std::env::set_var("RANTAICLAW_HTTPS_PROXY", "http://127.0.0.1:7891");
-        std::env::set_var("RANTAICLAW_NO_PROXY", "localhost,127.0.0.1");
+        let _g_proxy_enabled = crate::test_env::EnvGuard::set("RANTAICLAW_PROXY_ENABLED", "true");
+        let _g_proxy_scope =
+            crate::test_env::EnvGuard::set("RANTAICLAW_PROXY_SCOPE", "environment");
+        let _g_http_proxy =
+            crate::test_env::EnvGuard::set("RANTAICLAW_HTTP_PROXY", "http://127.0.0.1:7890");
+        let _g_https_proxy =
+            crate::test_env::EnvGuard::set("RANTAICLAW_HTTPS_PROXY", "http://127.0.0.1:7891");
+        let _g_no_proxy =
+            crate::test_env::EnvGuard::set("RANTAICLAW_NO_PROXY", "localhost,127.0.0.1");
 
         config.apply_env_overrides();
 
@@ -11296,8 +11597,6 @@ default_model = "legacy-model"
         assert!(std::env::var("NO_PROXY")
             .ok()
             .is_some_and(|value| value.contains("localhost")));
-
-        clear_proxy_env_test_vars();
     }
 
     fn runtime_proxy_cache_contains(cache_key: &str) -> bool {
@@ -11309,6 +11608,8 @@ default_model = "legacy-model"
 
     #[test]
     async fn runtime_proxy_client_cache_reuses_default_profile_key() {
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
         let service_key = format!(
             "provider.cache_test.{}",
             std::time::SystemTime::now()
@@ -11334,6 +11635,8 @@ default_model = "legacy-model"
 
     #[test]
     async fn set_runtime_proxy_config_clears_runtime_proxy_client_cache() {
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
         let service_key = format!(
             "provider.cache_timeout_test.{}",
             std::time::SystemTime::now()
@@ -11360,6 +11663,8 @@ default_model = "legacy-model"
     /// has the timeout pair).
     #[test]
     async fn runtime_proxy_default_builder_carries_bounded_timeouts() {
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
         let service_key = format!(
             "provider.default_timeout_test.{}",
             std::time::SystemTime::now()
@@ -11396,6 +11701,8 @@ default_model = "legacy-model"
     /// a regression for the default builder too.
     #[tokio::test]
     async fn runtime_proxy_bounded_client_fails_within_the_bound() {
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
         // Bind a listener that accepts the TCP connection but never writes
         // a response, so the request hangs on the read. The thread detaches
         // so the test does not block on its own teardown — the OS reclaims
@@ -11437,6 +11744,8 @@ default_model = "legacy-model"
 
     #[test]
     async fn build_runtime_proxy_client_no_redirect_is_cached() {
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
         let service_key = format!(
             "provider.cache_no_redirect_test.{}",
             std::time::SystemTime::now()
@@ -13409,6 +13718,7 @@ default_model = "legacy-model"
         std::thread::sleep(std::time::Duration::from_millis(50));
         store_runtime_row(&workspace, "k", "fresh runtime text");
 
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         super::retry_unimported_markdown_imports(&workspace, false);
 
@@ -13688,6 +13998,7 @@ default_model = "legacy-model"
              [cost.prices.\"anthropic/claude-sonnet-4\"]\ninput = 3.0\noutput = 15.0\n\n\
              [cost.prices.\"openai/gpt-4\"]\ninput = 30.0\noutput = 60.0\n",
         );
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         let _config = Config::load_or_init().await.unwrap();
         let logged = logs.contents();
@@ -13725,6 +14036,7 @@ default_model = "legacy-model"
             "schema_version = 24\n\n[agent]\nmax_history_messages = 20\n\n\
              [cost]\nmax_tokens_per_day = 2000000\n",
         );
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         let _config = Config::load_or_init().await.unwrap();
         let logged = logs.contents();
@@ -13744,6 +14056,7 @@ default_model = "legacy-model"
              [cost.prices.\"anthropic/claude-sonnet-4\"]\n\
              input_per_million = 3.0\noutput_per_million = 15.0\n",
         );
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         let config = Config::load_or_init().await.unwrap();
         let logged = logs.contents();
@@ -13783,6 +14096,7 @@ default_model = "legacy-model"
         )
         .unwrap();
 
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         let _config = Config::load_or_init().await.unwrap();
 
@@ -13840,6 +14154,7 @@ default_model = "legacy-model"
         std::thread::sleep(std::time::Duration::from_millis(50));
         store_runtime_row(workspace, "k", "new");
 
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         let _second = Config::load_or_init().await.unwrap();
 
@@ -13977,6 +14292,7 @@ default_model = "legacy-model"
         // after the markdown files were copied.
         std::fs::write(workspace.join("memory").join("brain.db"), "not a database").unwrap();
 
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         let config = Config::load_or_init().await.unwrap();
 
@@ -14063,6 +14379,7 @@ default_model = "legacy-model"
             )
             .unwrap();
 
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         super::import_markdown_memory_into_sqlite(&workspace).unwrap();
 
@@ -14112,5 +14429,40 @@ default_model = "legacy-model"
             memory_md.contains("- **user_lang**: prefers Rust"),
             "the operator's line must stay in MEMORY.md: {memory_md}"
         );
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_interval_tests {
+    use super::HeartbeatConfig;
+
+    fn config(interval_minutes: u32) -> HeartbeatConfig {
+        HeartbeatConfig {
+            enabled: true,
+            interval_minutes,
+        }
+    }
+
+    #[test]
+    fn interval_below_the_minimum_is_raised_and_reported() {
+        let below = config(1);
+        assert_eq!(below.effective_interval_minutes(), 5);
+        let warning = below.interval_clamp_warning().expect("a warning");
+        assert!(warning.contains("= 1 "), "{warning}");
+        assert!(warning.contains("using 5 minutes"), "{warning}");
+    }
+
+    #[test]
+    fn interval_at_or_above_the_minimum_is_used_without_a_warning() {
+        for minutes in [5, 6, 30] {
+            let at_or_above = config(minutes);
+            assert_eq!(at_or_above.effective_interval_minutes(), minutes);
+            assert_eq!(at_or_above.interval_clamp_warning(), None);
+        }
+    }
+
+    #[test]
+    fn the_default_interval_needs_no_warning() {
+        assert_eq!(HeartbeatConfig::default().interval_clamp_warning(), None);
     }
 }

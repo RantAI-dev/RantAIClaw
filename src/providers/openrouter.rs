@@ -17,6 +17,16 @@ const PROJECT_URL: &str = "https://github.com/RantAI-dev/RantAIClaw";
 /// OpenRouter API base. Tests point `api_base` at a localhost fixture.
 const API_BASE: &str = "https://openrouter.ai/api/v1";
 
+/// The missing-key failure every request-time credential check reports:
+/// typed, so the retry wrapper and the gateway read the condition by type
+/// rather than by wording.
+fn missing_key_error() -> anyhow::Error {
+    anyhow::Error::new(super::provider_key_missing::ProviderKeyMissing::new(
+        "openrouter",
+        "OPENROUTER_API_KEY",
+    ))
+}
+
 pub struct OpenRouterProvider {
     credential: Option<String>,
     api_base: String,
@@ -287,8 +297,7 @@ impl Provider for OpenRouterProvider {
         model: &str,
         temperature: f64,
     ) -> anyhow::Result<String> {
-        let credential = self.credential.as_ref()
-            .ok_or_else(|| anyhow::anyhow!("OpenRouter API key not set. Run `rantaiclaw onboard` or set OPENROUTER_API_KEY env var."))?;
+        let credential = self.credential.as_ref().ok_or_else(missing_key_error)?;
 
         let mut messages = Vec::new();
 
@@ -340,8 +349,7 @@ impl Provider for OpenRouterProvider {
         model: &str,
         temperature: f64,
     ) -> anyhow::Result<String> {
-        let credential = self.credential.as_ref()
-            .ok_or_else(|| anyhow::anyhow!("OpenRouter API key not set. Run `rantaiclaw onboard` or set OPENROUTER_API_KEY env var."))?;
+        let credential = self.credential.as_ref().ok_or_else(missing_key_error)?;
 
         let api_messages: Vec<Message> = messages
             .iter()
@@ -387,11 +395,7 @@ impl Provider for OpenRouterProvider {
         model: &str,
         temperature: f64,
     ) -> anyhow::Result<ProviderChatResponse> {
-        let credential = self.credential.as_ref().ok_or_else(|| {
-            anyhow::anyhow!(
-            "OpenRouter API key not set. Run `rantaiclaw onboard` or set OPENROUTER_API_KEY env var."
-        )
-        })?;
+        let credential = self.credential.as_ref().ok_or_else(missing_key_error)?;
 
         let tools = Self::convert_tools(request.tools);
         let native_request = NativeChatRequest {
@@ -452,11 +456,7 @@ impl Provider for OpenRouterProvider {
         temperature: f64,
         text_tx: tokio::sync::mpsc::Sender<String>,
     ) -> anyhow::Result<ProviderChatResponse> {
-        let credential = self.credential.as_ref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "OpenRouter API key not set. Run `rantaiclaw onboard` or set OPENROUTER_API_KEY env var."
-            )
-        })?;
+        let credential = self.credential.as_ref().ok_or_else(missing_key_error)?;
 
         let url = self.chat_completions_url();
         let send = |stream_options: Option<StreamOptions>| {
@@ -599,11 +599,7 @@ impl Provider for OpenRouterProvider {
         model: &str,
         temperature: f64,
     ) -> anyhow::Result<ProviderChatResponse> {
-        let credential = self.credential.as_ref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "OpenRouter API key not set. Run `rantaiclaw onboard` or set OPENROUTER_API_KEY env var."
-            )
-        })?;
+        let credential = self.credential.as_ref().ok_or_else(missing_key_error)?;
 
         // Convert tool JSON values to NativeToolSpec
         let native_tools: Option<Vec<NativeToolSpec>> = if tools.is_empty() {

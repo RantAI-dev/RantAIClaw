@@ -301,6 +301,47 @@ pub(crate) fn skill_disabled_in_config(config: &crate::config::Config, skill_nam
         .unwrap_or(false)
 }
 
+/// One digest per skill name over everything the agent's prompt is built from:
+/// the description, version, tags, tools, prompts (the whole `SKILL.md` body),
+/// the remote flag and the manifest location.
+///
+/// Compare two results with `!=` to learn whether a reload would change the
+/// prompt. Comparing names alone misses an edit to a skill's content, which
+/// keeps its name. A name that two skills share (the profile and workspace
+/// roots) folds into one entry, so a change to either still shows.
+///
+/// The digest is only meaningful inside one process: `DefaultHasher` makes no
+/// promise across Rust releases.
+pub(crate) fn skill_fingerprints(skills: &[Skill]) -> std::collections::BTreeMap<String, u64> {
+    use std::hash::{Hash, Hasher};
+
+    let mut digests = std::collections::BTreeMap::new();
+    for skill in skills {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        digests.get(&skill.name).hash(&mut hasher);
+        skill.description.hash(&mut hasher);
+        skill.version.hash(&mut hasher);
+        skill.tags.hash(&mut hasher);
+        skill.prompts.hash(&mut hasher);
+        skill.remote.hash(&mut hasher);
+        skill.location.hash(&mut hasher);
+        skill.tools.len().hash(&mut hasher);
+        for tool in &skill.tools {
+            tool.name.hash(&mut hasher);
+            tool.description.hash(&mut hasher);
+            tool.kind.hash(&mut hasher);
+            tool.command.hash(&mut hasher);
+            // `HashMap` iterates in a different order per instance, so a plain
+            // hash of `args` would differ between two loads of the same file.
+            let mut args: Vec<_> = tool.args.iter().collect();
+            args.sort();
+            args.hash(&mut hasher);
+        }
+        digests.insert(skill.name.clone(), hasher.finish());
+    }
+    digests
+}
+
 /// Load all skills from the workspace skills directory
 pub fn load_skills(workspace_dir: &Path) -> Vec<Skill> {
     load_skills_with_open_skills_config(workspace_dir, None, None, None)
@@ -1730,10 +1771,7 @@ fn is_clawhub_managed_skill(dir: &Path, slug: &str) -> bool {
 
 /// Handle the `skills` CLI command
 #[allow(clippy::too_many_lines)]
-pub(crate) fn handle_command(
-    command: crate::SkillCommands,
-    config: &crate::config::Config,
-) -> Result<()> {
+pub fn handle_command(command: crate::SkillCommands, config: &crate::config::Config) -> Result<()> {
     let workspace_dir = &config.workspace_dir;
     match command {
         crate::SkillCommands::List => {
@@ -2360,41 +2398,7 @@ fn set_enabled_and_report(config: &crate::config::Config, name: &str, enabled: b
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::{Mutex, OnceLock};
-
-    fn open_skills_env_lock() -> &'static Mutex<()> {
-        static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        ENV_LOCK.get_or_init(|| Mutex::new(()))
-    }
-
-    struct EnvVarGuard {
-        key: &'static str,
-        original: Option<String>,
-    }
-
-    impl EnvVarGuard {
-        fn unset(key: &'static str) -> Self {
-            let original = std::env::var(key).ok();
-            std::env::remove_var(key);
-            Self { key, original }
-        }
-
-        fn set(key: &'static str, value: &str) -> Self {
-            let original = std::env::var(key).ok();
-            std::env::set_var(key, value);
-            Self { key, original }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            if let Some(value) = &self.original {
-                std::env::set_var(self.key, value);
-            } else {
-                std::env::remove_var(self.key);
-            }
-        }
-    }
+    use std::sync::Mutex;
 
     /// Isolated fake-profile + workspace harness for tests that exercise
     /// `load_skills_with_config`/`load_skills_with_status`, which call
@@ -2403,14 +2407,17 @@ mod tests {
     /// Holds `crate::test_env::ENV_LOCK` for its entire lifetime — keep the
     /// returned harness alive for the whole test body — so no other test
     /// thread can observe or clobber these vars concurrently; both vars are
-    /// restored on drop (same save/restore pattern as `EnvVarGuard`).
+    /// restored on drop by the crate guards.
+    ///
+    /// The fields drop in declaration order, so the environment is restored
+    /// while the lock is still held: the lock comes last.
     struct FakeProfileEnv {
-        _lock: tokio::sync::MutexGuard<'static, ()>,
-        _home: EnvVarGuard,
-        _profile: EnvVarGuard,
+        _home: crate::test_env::EnvGuard,
+        _profile: crate::test_env::EnvGuard,
         // Kept alive only so the backing directory isn't deleted early;
         // never read again after `new()` computes `workspace_dir` from it.
         _tempdir: tempfile::TempDir,
+        _lock: tokio::sync::MutexGuard<'static, ()>,
     }
 
     impl FakeProfileEnv {
@@ -2422,14 +2429,14 @@ mod tests {
         fn new() -> (Self, PathBuf) {
             let lock = crate::test_env::ENV_LOCK.blocking_lock();
             let tempdir = tempfile::tempdir().unwrap();
-            let home = EnvVarGuard::set("HOME", &tempdir.path().to_string_lossy());
-            let profile = EnvVarGuard::unset("RANTAICLAW_PROFILE");
+            let home = crate::test_env::EnvGuard::set("HOME", tempdir.path());
+            let profile = crate::test_env::EnvGuard::unset("RANTAICLAW_PROFILE");
             let workspace_dir = tempdir.path().join("workspace");
             let harness = Self {
-                _lock: lock,
                 _home: home,
                 _profile: profile,
                 _tempdir: tempdir,
+                _lock: lock,
             };
             (harness, workspace_dir)
         }
@@ -2448,6 +2455,140 @@ mod tests {
             None => format!("# {dirname}\nA test skill.\n"),
         };
         fs::write(skill_dir.join("SKILL.md"), body).unwrap();
+    }
+
+    fn fingerprint_skill(name: &str, description: &str, body: &str) -> Skill {
+        Skill {
+            name: name.to_string(),
+            description: description.to_string(),
+            version: "0.1.0".to_string(),
+            author: None,
+            tags: Vec::new(),
+            tools: Vec::new(),
+            prompts: vec![body.to_string()],
+            location: Some(PathBuf::from(format!("/skills/{name}/SKILL.md"))),
+            requires: SkillRequires::default(),
+            install_recipes: Vec::new(),
+            remote: false,
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn fingerprints_of_identical_skills_are_equal() {
+        let mut args = HashMap::new();
+        for i in 0..8 {
+            args.insert(format!("arg{i}"), format!("value{i}"));
+        }
+        let mut with_tool = fingerprint_skill("notes", "Keeps notes.", "# Notes\nBody.\n");
+        with_tool.tools.push(SkillTool {
+            name: "save".to_string(),
+            description: "Save a note.".to_string(),
+            kind: "shell".to_string(),
+            command: "echo saved".to_string(),
+            args,
+        });
+
+        // A second copy rebuilds `args` with a fresh `HashMap`, whose
+        // iteration order differs from the first one's.
+        let mut reloaded = with_tool.clone();
+        reloaded.tools[0].args = with_tool.tools[0]
+            .args
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        assert_eq!(
+            skill_fingerprints(&[with_tool, fingerprint_skill("other", "Other.", "# Other\n")]),
+            skill_fingerprints(&[reloaded, fingerprint_skill("other", "Other.", "# Other\n")]),
+        );
+    }
+
+    #[test]
+    fn fingerprints_change_when_only_the_skill_body_changes() {
+        let before = [fingerprint_skill(
+            "notes",
+            "Keeps notes.",
+            "# Notes\nOld.\n",
+        )];
+        let after = [fingerprint_skill(
+            "notes",
+            "Keeps notes.",
+            "# Notes\nNew.\n",
+        )];
+
+        assert_eq!(
+            before[0].name, after[0].name,
+            "the edit keeps the skill name"
+        );
+        assert_ne!(skill_fingerprints(&before), skill_fingerprints(&after));
+    }
+
+    #[test]
+    fn fingerprints_change_when_only_the_description_changes() {
+        let before = [fingerprint_skill("notes", "Keeps notes.", "# Notes\n")];
+        let after = [fingerprint_skill(
+            "notes",
+            "Keeps meeting notes.",
+            "# Notes\n",
+        )];
+
+        assert_ne!(skill_fingerprints(&before), skill_fingerprints(&after));
+    }
+
+    #[test]
+    fn fingerprints_change_when_a_tool_changes() {
+        let plain = fingerprint_skill("notes", "Keeps notes.", "# Notes\n");
+        let mut with_tool = plain.clone();
+        with_tool.tools.push(SkillTool {
+            name: "save".to_string(),
+            description: "Save a note.".to_string(),
+            kind: "shell".to_string(),
+            command: "echo saved".to_string(),
+            args: HashMap::new(),
+        });
+        let mut other_command = with_tool.clone();
+        other_command.tools[0].command = "echo stored".to_string();
+
+        let fingerprints = [
+            skill_fingerprints(&[plain]),
+            skill_fingerprints(&[with_tool]),
+            skill_fingerprints(&[other_command]),
+        ];
+        assert_ne!(fingerprints[0], fingerprints[1]);
+        assert_ne!(fingerprints[1], fingerprints[2]);
+    }
+
+    #[test]
+    fn fingerprints_change_when_a_skill_is_added_removed_or_renamed() {
+        let one = [fingerprint_skill("notes", "Keeps notes.", "# Notes\n")];
+        let two = [
+            fingerprint_skill("notes", "Keeps notes.", "# Notes\n"),
+            fingerprint_skill("summary", "Summarizes.", "# Summary\n"),
+        ];
+        let renamed = [fingerprint_skill("memos", "Keeps notes.", "# Notes\n")];
+
+        assert_ne!(skill_fingerprints(&one), skill_fingerprints(&two));
+        assert_ne!(skill_fingerprints(&two), skill_fingerprints(&one));
+        assert_ne!(skill_fingerprints(&one), skill_fingerprints(&renamed));
+        assert_eq!(
+            skill_fingerprints(&two).keys().collect::<Vec<_>>(),
+            ["notes", "summary"]
+        );
+    }
+
+    #[test]
+    fn fingerprints_see_a_change_to_either_of_two_skills_sharing_a_name() {
+        let profile_copy = fingerprint_skill("notes", "Keeps notes.", "# Notes\nProfile.\n");
+        let workspace_copy = fingerprint_skill("notes", "Keeps notes.", "# Notes\nWorkspace.\n");
+        let mut edited_profile_copy = profile_copy.clone();
+        edited_profile_copy.prompts = vec!["# Notes\nProfile, edited.\n".to_string()];
+
+        assert_ne!(
+            skill_fingerprints(&[profile_copy.clone(), workspace_copy.clone()]),
+            skill_fingerprints(&[edited_profile_copy, workspace_copy]),
+            "an edit to the first of two same-named skills must show"
+        );
     }
 
     #[test]
@@ -3094,14 +3235,12 @@ description = "Bare minimum"
 
     #[test]
     fn load_skills_with_config_reads_open_skills_dir_without_network() {
-        let _env_guard = open_skills_env_lock().lock().unwrap();
-        let _enabled_guard = EnvVarGuard::unset("RANTAICLAW_OPEN_SKILLS_ENABLED");
-        let _dir_guard = EnvVarGuard::unset("RANTAICLAW_OPEN_SKILLS_DIR");
-        // Pin `HOME` too: `load_skills_with_config` reads the active
-        // profile's skills dir (root 1). Acquired AFTER the open-skills
-        // lock to match the order `remove_out_of_root_path_is_rejected`
-        // uses — taking these two in opposite orders can deadlock.
+        // Pin `HOME` first: `load_skills_with_config` reads the active
+        // profile's skills dir (root 1), and `FakeProfileEnv::new()` takes
+        // the crate `ENV_LOCK` for the rest of the test.
         let (_env, _unused_ws) = FakeProfileEnv::new();
+        let _enabled_guard = crate::test_env::EnvGuard::unset("RANTAICLAW_OPEN_SKILLS_ENABLED");
+        let _dir_guard = crate::test_env::EnvGuard::unset("RANTAICLAW_OPEN_SKILLS_DIR");
 
         let dir = tempfile::tempdir().unwrap();
         let workspace_dir = dir.path().join("workspace");
@@ -3133,14 +3272,12 @@ description = "Bare minimum"
         // A remote open-skills entry with the SAME name as a local/bundled
         // skill must never shadow or duplicate it — local skills load first
         // and win the dedup (Step 1).
-        let _env_guard = open_skills_env_lock().lock().unwrap();
-        let _enabled_guard = EnvVarGuard::unset("RANTAICLAW_OPEN_SKILLS_ENABLED");
-        let _dir_guard = EnvVarGuard::unset("RANTAICLAW_OPEN_SKILLS_DIR");
-        // Pin `HOME` too: `load_skills_with_config` reads the active
-        // profile's skills dir (root 1). Acquired AFTER the open-skills
-        // lock to match the order `remove_out_of_root_path_is_rejected`
-        // uses — taking these two in opposite orders can deadlock.
+        // Pin `HOME` first: `load_skills_with_config` reads the active
+        // profile's skills dir (root 1), and `FakeProfileEnv::new()` takes
+        // the crate `ENV_LOCK` for the rest of the test.
         let (_env, _unused_ws) = FakeProfileEnv::new();
+        let _enabled_guard = crate::test_env::EnvGuard::unset("RANTAICLAW_OPEN_SKILLS_ENABLED");
+        let _dir_guard = crate::test_env::EnvGuard::unset("RANTAICLAW_OPEN_SKILLS_DIR");
 
         let dir = tempfile::tempdir().unwrap();
         let workspace_dir = dir.path().join("workspace");
@@ -3506,19 +3643,13 @@ description = "Bare minimum"
 
     #[test]
     fn remove_out_of_root_path_is_rejected() {
-        // Recover from poisoning rather than `.unwrap()`: this mutex is
-        // shared with `load_skills_with_config_reads_open_skills_dir_without_network`,
-        // a pre-existing test that is non-hermetic on this box (reads the
-        // real `$HOME` profile) and can itself panic while holding the lock.
-        // That test's brokenness is out of scope for this plan; this test
-        // must not spuriously fail just because it ran second.
-        let _env_guard = open_skills_env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _enabled_guard = EnvVarGuard::unset("RANTAICLAW_OPEN_SKILLS_ENABLED");
-        let _dir_guard = EnvVarGuard::unset("RANTAICLAW_OPEN_SKILLS_DIR");
-
+        // `FakeProfileEnv::new()` takes the crate `ENV_LOCK` (the one lock for
+        // the whole crate) and holds it for the rest of the test, so the
+        // open-skills variables are only touched while it is held.
         let (_env, workspace_dir) = FakeProfileEnv::new();
+        let _enabled_guard = crate::test_env::EnvGuard::unset("RANTAICLAW_OPEN_SKILLS_ENABLED");
+        let _dir_guard = crate::test_env::EnvGuard::unset("RANTAICLAW_OPEN_SKILLS_DIR");
+
         fs::create_dir_all(workspace_dir.join("skills")).unwrap();
 
         // A skill loaded from the flat open-skills repo has `location` set
@@ -3561,7 +3692,7 @@ description = "Bare minimum"
     /// Minimal blocking mock ClawHub server for `update_*` tests. Serves the
     /// three endpoints `install_one` walks (`GET /skills/<slug>`, `GET
     /// /skills/<slug>/versions/<v>`, `GET /skills/<slug>/file?...`, modeled
-    /// on `tests/onboard_skills_section.rs`'s `spawn_mock_clawhub_full`).
+    /// on `tests/it/onboard_skills_section.rs`'s `spawn_mock_clawhub_full`).
     /// When `fail_detail` is set, the detail endpoint always 404s (models a
     /// failed fetch) so `install_one` never gets past step 1.
     ///
@@ -3795,7 +3926,8 @@ description = "Bare minimum"
             MockClawhubFile::hashed("SKILL.md", &skill_md),
             MockClawhubFile::hashed("run.sh", &run_sh),
         ]);
-        let _clawhub = EnvVarGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
+        let _clawhub =
+            crate::test_env::EnvGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
 
         run_clawhub_install(&workspace_dir, "demo").expect("a fully hashed manifest must install");
 
@@ -3824,7 +3956,8 @@ description = "Bare minimum"
             MockClawhubFile::hashed("SKILL.md", &skill_md),
             MockClawhubFile::raw_sha("run.sh", b"#!/bin/sh\n", ""),
         ]);
-        let _clawhub = EnvVarGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
+        let _clawhub =
+            crate::test_env::EnvGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
 
         let err = run_clawhub_install(&workspace_dir, "demo")
             .expect_err("a file listed with an empty sha256 must refuse the install");
@@ -3869,7 +4002,8 @@ description = "Bare minimum"
                 sha256: None,
             },
         ]);
-        let _clawhub = EnvVarGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
+        let _clawhub =
+            crate::test_env::EnvGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
 
         let err = run_clawhub_install(&workspace_dir, "demo")
             .expect_err("a file listed without a sha256 key must refuse the install");
@@ -3906,7 +4040,8 @@ description = "Bare minimum"
             MockClawhubFile::hashed("SKILL.md", &skill_md),
             MockClawhubFile::raw_sha("SKILL.toml", &skill_toml, ""),
         ]);
-        let _clawhub = EnvVarGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
+        let _clawhub =
+            crate::test_env::EnvGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
 
         let err = run_clawhub_install(&workspace_dir, "demo")
             .expect_err("an unhashed SKILL.toml must refuse the install");
@@ -3939,7 +4074,8 @@ description = "Bare minimum"
             MockClawhubFile::hashed("SKILL.md", &skill_md),
             MockClawhubFile::raw_sha("run.sh", b"#!/bin/sh\n", "abc123"),
         ]);
-        let _clawhub = EnvVarGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
+        let _clawhub =
+            crate::test_env::EnvGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
 
         let err = run_clawhub_install(&workspace_dir, "demo")
             .expect_err("a truncated sha256 must refuse the install");
@@ -3976,7 +4112,8 @@ description = "Bare minimum"
             MockClawhubFile::hashed("SKILL.md", &skill_md),
             MockClawhubFile::raw_sha("run.sh", &run_sh, &zeros),
         ]);
-        let _clawhub = EnvVarGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
+        let _clawhub =
+            crate::test_env::EnvGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
 
         let err = run_clawhub_install(&workspace_dir, "demo")
             .expect_err("a wrong sha256 must fail the install");
@@ -4007,7 +4144,8 @@ description = "Bare minimum"
             MockClawhubFile::hashed("SKILL.md", &new_skill_md),
             MockClawhubFile::raw_sha("run.sh", b"#!/bin/sh\n", ""),
         ]);
-        let _clawhub = EnvVarGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
+        let _clawhub =
+            crate::test_env::EnvGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
 
         let mut config = crate::config::Config::default();
         config.workspace_dir = workspace_dir.clone();
@@ -4052,7 +4190,8 @@ description = "Bare minimum"
         let new_body = b"# demo skill\n\nUpdated content from ClawHub.\n".to_vec();
         let new_sha = sha256_hex(&new_body);
         let base = spawn_mock_clawhub(new_body.clone(), new_sha, false);
-        let _clawhub = EnvVarGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
+        let _clawhub =
+            crate::test_env::EnvGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
 
         let mut config = crate::config::Config::default();
         config.workspace_dir = workspace_dir.clone();
@@ -4094,7 +4233,8 @@ description = "Bare minimum"
         // transient network error, or a bundled/non-ClawHub slug that
         // somehow slipped past the origin guard).
         let base = spawn_mock_clawhub(Vec::new(), String::new(), true);
-        let _clawhub = EnvVarGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
+        let _clawhub =
+            crate::test_env::EnvGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
 
         let mut config = crate::config::Config::default();
         config.workspace_dir = workspace_dir.clone();
@@ -4159,7 +4299,7 @@ description = "Bare minimum"
         // Point CLAWHUB_BASE_URL_ENV at a dead port — if the origin guard
         // is ever bypassed, the resulting network attempt fails fast and
         // loud instead of silently succeeding or hanging.
-        let _clawhub = EnvVarGuard::set(
+        let _clawhub = crate::test_env::EnvGuard::set(
             crate::skills::clawhub::CLAWHUB_BASE_URL_ENV,
             "http://127.0.0.1:1",
         );
@@ -4217,7 +4357,8 @@ description = "Bare minimum"
         let new_body = b"# weather-dir\n\nUpdated via --all.\n".to_vec();
         let new_sha = sha256_hex(&new_body);
         let base = spawn_mock_clawhub(new_body.clone(), new_sha, false);
-        let _clawhub = EnvVarGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
+        let _clawhub =
+            crate::test_env::EnvGuard::set(crate::skills::clawhub::CLAWHUB_BASE_URL_ENV, &base);
 
         let mut config = crate::config::Config::default();
         config.workspace_dir = workspace_dir.clone();
@@ -4634,7 +4775,7 @@ description = "Bare minimum"
     fn install_deps_download_with_wrong_sha256_errors_and_leaves_no_executable() {
         let (_env, workspace_dir) = FakeProfileEnv::new();
         let data = tempfile::tempdir().unwrap();
-        let _data = EnvVarGuard::set("XDG_DATA_HOME", &data.path().to_string_lossy());
+        let _data = crate::test_env::EnvGuard::set("XDG_DATA_HOME", data.path());
 
         let body = b"#!/bin/sh\necho wrong-hash-probe\n".to_vec();
         let base = spawn_mock_file(body);
@@ -4746,7 +4887,7 @@ description = "Bare minimum"
     fn unmet_accepts_a_binary_in_the_skill_own_tools_directory() {
         let _env = crate::test_env::ENV_LOCK.blocking_lock();
         let data = tempfile::tempdir().unwrap();
-        let _data = EnvVarGuard::set("XDG_DATA_HOME", &data.path().to_string_lossy());
+        let _data = crate::test_env::EnvGuard::set("XDG_DATA_HOME", data.path());
 
         let skill = skill_with_bin("own-tools-skill", "own-tools-bin");
         write_executable(
@@ -4784,7 +4925,7 @@ description = "Bare minimum"
     fn a_skill_whose_binary_lives_in_its_own_tools_directory_is_not_gated() {
         let (_env, workspace_dir) = FakeProfileEnv::new();
         let data = tempfile::tempdir().unwrap();
-        let _data = EnvVarGuard::set("XDG_DATA_HOME", &data.path().to_string_lossy());
+        let _data = crate::test_env::EnvGuard::set("XDG_DATA_HOME", data.path());
 
         write_probe_skill(
             &workspace_dir.join("skills"),
@@ -4831,7 +4972,7 @@ description = "Bare minimum"
             fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let previous_path = std::env::var("PATH").unwrap_or_default();
-        let _path = EnvVarGuard::set(
+        let _path = crate::test_env::EnvGuard::set(
             "PATH",
             &format!("{}:{previous_path}", bin_dir.path().display()),
         );

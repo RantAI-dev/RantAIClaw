@@ -62,7 +62,7 @@ impl MineruExtractor {
 #[async_trait]
 impl Extractor for MineruExtractor {
     fn name(&self) -> &str {
-        "MineruExtractor"
+        "MinerU service"
     }
 
     async fn extract(&self, pdf_bytes: &[u8]) -> KbResult<ExtractionResult> {
@@ -70,10 +70,7 @@ impl Extractor for MineruExtractor {
         let part = multipart::Part::bytes(pdf_bytes.to_vec())
             .file_name("document.pdf")
             .mime_str("application/pdf")
-            .map_err(|e| KbError::Extraction {
-                extractor: "MineruExtractor".into(),
-                message: format!("invalid mime: {e}"),
-            })?;
+            .map_err(|e| KbError::Other(format!("MineruExtractor invalid mime: {e}")))?;
         let form = multipart::Form::new().part("file", part);
 
         let url = format!("{}/extract", self.base_url);
@@ -83,25 +80,28 @@ impl Extractor for MineruExtractor {
             .multipart(form)
             .send()
             .await
-            .map_err(|e| KbError::Extraction {
-                extractor: "MineruExtractor".into(),
-                message: e.to_string(),
+            .map_err(|e| KbError::ExtractorUnavailable {
+                extractor: "MinerU service".into(),
+                message: e.without_url().to_string(),
             })?;
 
         let status = res.status();
         if !status.is_success() {
             let body = res.text().await.unwrap_or_default();
             let truncated: String = body.chars().take(300).collect();
-            return Err(KbError::Extraction {
-                extractor: "MineruExtractor".into(),
+            return Err(KbError::ExtractorUnavailable {
+                extractor: "MinerU service".into(),
                 message: format!("mineru sidecar {}: {}", status.as_u16(), truncated),
             });
         }
 
-        let data: MineruResponse = res.json().await.map_err(|e| KbError::Extraction {
-            extractor: "MineruExtractor".into(),
-            message: format!("response parse: {e}"),
-        })?;
+        let data: MineruResponse = res
+            .json()
+            .await
+            .map_err(|e| KbError::ExtractorUnavailable {
+                extractor: "MinerU service".into(),
+                message: format!("response parse: {e}"),
+            })?;
 
         let took_ms = data.ms.unwrap_or_else(|| elapsed_ms(t0));
         Ok(ExtractionResult {

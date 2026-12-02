@@ -98,7 +98,7 @@ impl OllamaOcrExtractor {
 #[async_trait]
 impl Extractor for OllamaOcrExtractor {
     fn name(&self) -> &str {
-        "OllamaOcrExtractor"
+        "OCR service"
     }
 
     /// `image_bytes` must be image data (PNG/JPEG/GIF/WebP/etc.), not a PDF —
@@ -121,25 +121,28 @@ impl Extractor for OllamaOcrExtractor {
             .json(&body)
             .send()
             .await
-            .map_err(|e| KbError::Extraction {
-                extractor: "OllamaOcrExtractor".into(),
-                message: e.to_string(),
+            .map_err(|e| KbError::ExtractorUnavailable {
+                extractor: "OCR service".into(),
+                message: e.without_url().to_string(),
             })?;
 
         let status = res.status();
         if !status.is_success() {
             let body_text = res.text().await.unwrap_or_default();
             let truncated: String = body_text.chars().take(300).collect();
-            return Err(KbError::Extraction {
-                extractor: "OllamaOcrExtractor".into(),
+            return Err(KbError::ExtractorUnavailable {
+                extractor: "OCR service".into(),
                 message: format!("ollama OCR endpoint {}: {}", status.as_u16(), truncated),
             });
         }
 
-        let data: OllamaGenerateResponse = res.json().await.map_err(|e| KbError::Extraction {
-            extractor: "OllamaOcrExtractor".into(),
-            message: format!("response parse: {e}"),
-        })?;
+        let data: OllamaGenerateResponse =
+            res.json()
+                .await
+                .map_err(|e| KbError::ExtractorUnavailable {
+                    extractor: "OCR service".into(),
+                    message: format!("response parse: {e}"),
+                })?;
 
         Ok(ExtractionResult {
             text: data.response,

@@ -8,6 +8,7 @@
 //! - Header sanitization (handled by axum/hyper)
 
 pub mod api_v1;
+pub(crate) mod client_provider_id;
 pub mod config_api;
 pub mod cron_api;
 pub mod task_handlers;
@@ -1484,12 +1485,26 @@ pub async fn run_gateway(
     // to would be a different program. Best-effort: a gateway that cannot build
     // a channel runtime must still serve the console so the operator can fix the
     // configuration; inbound webhooks then answer 503 with the reason.
+    // Resolve the observer HERE, before the webhook dispatch and the router are
+    // built, so this fn owns the one handle both paths record through and the
+    // flush at the end of the shutdown below reaches both. `Some` (the daemon's
+    // shared observer) passes through; `None` — the standalone gateway IS the
+    // process — builds the same factory's observer one frame earlier. No
+    // caller-visible change: `build_gateway_router` and `build_channel_runtime`
+    // still build one for their own direct callers that pass `None`.
+    let observer: Arc<dyn crate::observability::Observer> = observer
+        .unwrap_or_else(|| Arc::from(crate::observability::create_observer(&config.observability)));
+
     let channel_bus = match channel_bus {
         Some(bus) => bus,
         None => {
             let bus = Arc::new(crate::channels::ChannelBus::default());
             match crate::channels::spawn_webhook_dispatch(
                 &config,
+                // The same observer the router records through and this fn
+                // flushes on shutdown. Without it the webhook dispatch builds
+                // its own registry that nobody ever flushes.
+                Some(Arc::clone(&observer)),
                 // A child token, so a supervisor restart of this gateway tears
                 // its dispatch loop down instead of leaving a second one behind.
                 shutdown.child_token(),
@@ -1507,7 +1522,8 @@ pub async fn run_gateway(
         }
     };
 
-    let (state, app) = build_gateway_router(config.clone(), observer, Some(channel_bus))?;
+    let (state, app) =
+        build_gateway_router(config.clone(), Some(observer.clone()), Some(channel_bus))?;
 
     // Hot-reload: reflect on-disk config edits (e.g. a provider changed in the
     // TUI, another process) in the running gateway + the web console it serves,
@@ -1649,6 +1665,15 @@ pub async fn run_gateway(
         }
     }
 
+    // Graceful shutdown: serving has stopped, the reloader is cancelled and
+    // the tunnel is down, so nothing records through this observer anymore.
+    // Flush once here — next to the tunnel stop, on every path that reaches
+    // here (Ok or Err), BEFORE `serve_result?` so an error exit still ships
+    // what was recorded. Under the daemon this flushes the daemon's shared
+    // observer a second time (the daemon flushes after its drain too); a
+    // repeated OTel flush is harmless and a Prometheus flush is a no-op.
+    observer.flush();
+
     serve_result?;
 
     Ok(())
@@ -1702,6 +1727,12 @@ async fn handle_metrics(State(state): State<AppState>) -> impl IntoResponse {
         .downcast_ref::<crate::observability::PrometheusObserver>()
     {
         prom.encode()
+    } else if state.config.lock().observability.backend == "prometheus" {
+        // The config asks for prometheus, but the observer is the one the
+        // process started with: a reload cannot swap it, because the channels,
+        // cron and heartbeat share it. Repeating "set the backend" would send an
+        // operator who already set it in circles.
+        String::from("# Prometheus is set in config, but the running observer was built before it: restart required to enable prometheus.\n")
     } else {
         String::from("# Prometheus backend not enabled. Set [observability] backend = \"prometheus\" in config.\n")
     };
@@ -1914,6 +1945,20 @@ fn apply_reloaded_config(
     live_autonomy: &LiveAutonomyRegistry,
 ) {
     let autonomy = fresh.autonomy.clone();
+    // The observer is built once at startup and shared with the channels, cron
+    // and heartbeat, so a reload cannot swap it. Say so instead of logging a
+    // reload that applied everything.
+    {
+        let running = config.lock();
+        if running.observability.backend != fresh.observability.backend {
+            tracing::warn!(
+                target: "gateway",
+                from = %running.observability.backend,
+                to = %fresh.observability.backend,
+                "observability backend changed in config; the change needs a restart to take effect"
+            );
+        }
+    }
     *config.lock() = fresh;
     *config_fingerprint.lock() = fresh_fp;
     security.apply_config(&autonomy);
@@ -2040,6 +2085,12 @@ async fn persist_pairing_tokens(config: Arc<Mutex<Config>>, pairing: &PairingGua
         .save()
         .await
         .context("Failed to persist paired tokens to config.toml")?;
+
+    // The file read above carries no environment overrides, but the running
+    // config was built with them. Fold them back in after the save (which
+    // would otherwise strip them) so an env-supplied credential, and the
+    // knowledge base it enables, survive a pairing.
+    updated_cfg.apply_env_overrides();
 
     // Keep shared runtime config in sync with persisted tokens.
     *config.lock() = updated_cfg;
@@ -2560,6 +2611,25 @@ async fn handle_webhook(
                 });
 
             tracing::error!("Webhook provider error: {}", sanitized);
+            // A provider that rejected the credential is a 502, not a 500:
+            // the gateway worked and the upstream refused the key. The answer
+            // carries the provider and the status, never the upstream body —
+            // the body can echo the credential back.
+            if let Some(sentence) = providers::provider_auth_failure_sentence(&e) {
+                let reason = providers::scrub_secret_patterns(&sentence);
+                tracing::warn!(detail = %reason, "Webhook: the provider rejected the credential");
+                let (status, body) = api_v1::provider_auth_failed_value(reason);
+                return (status, Json(body));
+            }
+            // A provider without a key is a 400, not a 500: the operator filed
+            // the configuration. The answer names the provider and the setting
+            // to fill in, never a key value.
+            if let Some(sentence) = providers::provider_key_missing_sentence(&e) {
+                let reason = providers::scrub_secret_patterns(&sentence);
+                tracing::warn!(detail = %reason, "Webhook: the provider has no key configured");
+                let (status, body) = api_v1::provider_key_missing_value(reason);
+                return (status, Json(body));
+            }
             let err = serde_json::json!({"error": "LLM request failed"});
             (StatusCode::INTERNAL_SERVER_ERROR, Json(err))
         }
@@ -2887,6 +2957,12 @@ async fn handle_whatsapp_message(
             Json(serde_json::json!({"error": "Invalid signature"})),
         )
             .into_response();
+    }
+
+    // Same locked-channel gate as the other channel webhook routes. It does
+    // nothing while the catalog supports whatsapp.
+    if let Some(refusal) = locked_channel_refusal("whatsapp") {
+        return refusal;
     }
 
     // Parse JSON body
@@ -3288,6 +3364,23 @@ async fn handle_trigger_webhook(
         Err(e) => {
             let sanitized = providers::sanitize_api_error(&e.to_string());
             tracing::error!("Trigger webhook error: {sanitized}");
+            // The same answer the `/webhook` door gives: a provider that
+            // rejected the credential is a 502, and the body names the
+            // provider and the status, never the upstream body.
+            if let Some(sentence) = providers::provider_auth_failure_sentence(&e) {
+                let reason = providers::scrub_secret_patterns(&sentence);
+                tracing::warn!(detail = %reason, "Trigger webhook: the provider rejected the credential");
+                let (status, body) = api_v1::provider_auth_failed_value(reason);
+                return (status, Json(body));
+            }
+            // And the same missing-key answer: a 400 naming the provider and
+            // the setting to fill in, never a key value.
+            if let Some(sentence) = providers::provider_key_missing_sentence(&e) {
+                let reason = providers::scrub_secret_patterns(&sentence);
+                tracing::warn!(detail = %reason, "Trigger webhook: the provider has no key configured");
+                let (status, body) = api_v1::provider_key_missing_value(reason);
+                return (status, Json(body));
+            }
             let err = serde_json::json!({"error": "Trigger execution failed"});
             (StatusCode::INTERNAL_SERVER_ERROR, Json(err))
         }
@@ -3490,6 +3583,92 @@ mod tests {
             crate::gateway::web_approval::session_granted_tools(sid).is_empty(),
             "a reload that carries a rung change must revoke the Always tool grants"
         );
+    }
+
+    /// The observer is built once at startup and shared with the channels, cron
+    /// and heartbeat, so a reload cannot swap it. A reload that changes the
+    /// backend says so in the log instead of reporting a success it did not
+    /// deliver.
+    #[test]
+    fn a_reload_that_changes_the_observability_backend_warns_that_a_restart_is_needed() {
+        let _env = crate::test_env::ENV_LOCK.blocking_lock();
+        let registry = super::LiveAutonomyRegistry::default();
+        let process_policy = std::sync::Arc::new(crate::security::SecurityPolicy::default());
+        let running = std::sync::Arc::new(super::Mutex::new(crate::config::Config::default()));
+        let fingerprint = std::sync::Arc::new(super::Mutex::new("old".to_string()));
+
+        let mut changed = crate::config::Config::default();
+        changed.observability.backend = "prometheus".to_string();
+        let warned = reload_log(|| {
+            super::apply_reloaded_config(
+                &running,
+                &fingerprint,
+                changed,
+                "new".to_string(),
+                &process_policy,
+                &registry,
+            );
+        });
+        assert!(
+            warned.contains("observability backend") && warned.contains("restart"),
+            "a changed backend must be reported as needing a restart: {warned}"
+        );
+
+        // Control: the same backend again is not news.
+        let unchanged = running.lock().clone();
+        let quiet = reload_log(|| {
+            super::apply_reloaded_config(
+                &running,
+                &fingerprint,
+                unchanged,
+                "newer".to_string(),
+                &process_policy,
+                &registry,
+            );
+        });
+        assert!(
+            !quiet.contains("observability backend"),
+            "a reload that keeps the backend must not warn about it: {quiet}"
+        );
+    }
+
+    /// The WARN-level output of `run`, as text.
+    fn reload_log(run: impl FnOnce()) -> String {
+        let _capture = crate::test_capture::CAPTURE_LOCK.blocking_lock();
+        #[derive(Clone, Default)]
+        struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .expect("lock the log buffer")
+                    .extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl tracing_subscriber::fmt::MakeWriter<'_> for Buffer {
+            type Writer = Self;
+
+            fn make_writer(&self) -> Self {
+                self.clone()
+            }
+        }
+
+        let buffer = Buffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        let bytes = buffer.0.lock().expect("lock the log buffer").clone();
+        String::from_utf8(bytes).expect("log output is utf-8")
     }
 
     /// Every reload through the reload step revokes the console's session
@@ -3841,6 +4020,25 @@ mod tests {
             7,
             "the webhook path must run under the same caps as every other transport"
         );
+    }
+
+    /// A config that still names a removed subscription login must not stop
+    /// the gateway from building: a build-time error would keep it from
+    /// binding, and the supervisor would retry the start in a loop. The
+    /// refusal happens when a request is sent, which other tests cover.
+    #[test]
+    fn the_router_builds_when_default_provider_is_a_removed_login() {
+        for name in ["copilot", "openai-codex", "qwen-code", "minimax-oauth"] {
+            let workspace = tempfile::tempdir().expect("temp workspace");
+            let mut config = crate::config::Config::default();
+            config.workspace_dir = workspace.path().to_path_buf();
+            config.default_provider = Some(name.into());
+
+            assert!(
+                super::build_gateway_router(config, None, None).is_ok(),
+                "default_provider = {name:?} must still build a router"
+            );
+        }
     }
 
     // ── One registry per process (plan 307) ─────────────────────────────────
@@ -4214,6 +4412,76 @@ mod tests {
         assert!(
             !process_is_alive(pid),
             "the tunnel child must be gone after the gateway returns: pid {pid}"
+        );
+    }
+
+    /// Counts `flush` calls only: the shutdown test below asserts on the
+    /// flush, and nothing else about the observer matters to it.
+    struct FlushCountingObserver {
+        flush_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::observability::Observer for FlushCountingObserver {
+        fn record_event(&self, _event: &crate::observability::ObserverEvent) {}
+        fn record_metric(&self, _metric: &crate::observability::traits::ObserverMetric) {}
+        fn flush(&self) {
+            self.flush_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn name(&self) -> &str {
+            "flush-counting"
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// The standalone gateway IS the process and owns its observer, and a
+    /// cancel of the shutdown token is the graceful path: the observer must be
+    /// flushed at least once before `run_gateway` returns, or everything
+    /// recorded since the last OTel export interval is lost on every SIGTERM.
+    #[tokio::test]
+    async fn run_gateway_flushes_the_observer_when_the_shutdown_token_is_cancelled() {
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let mut config = crate::config::Config::default();
+        config.workspace_dir = workspace.path().to_path_buf();
+
+        let flush_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observer: std::sync::Arc<dyn crate::observability::Observer> =
+            std::sync::Arc::new(FlushCountingObserver {
+                flush_count: std::sync::Arc::clone(&flush_count),
+            });
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gateway = tokio::spawn(super::run_gateway(
+            "127.0.0.1",
+            0,
+            config,
+            shutdown.clone(),
+            Some(std::sync::Arc::clone(&ready)),
+            Some(observer),
+            None,
+        ));
+
+        // The daemon awaits this same notify before it prints its "started"
+        // banner: it fires on the first successful bind, so the cancel below
+        // reaches a serving gateway rather than a startup that never got
+        // there. A startup fatal would never fire it and time out here.
+        tokio::time::timeout(std::time::Duration::from_secs(30), ready.notified())
+            .await
+            .expect("run_gateway must bind and fire ready within 30 s");
+
+        shutdown.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), gateway)
+            .await
+            .expect("run_gateway must return after the shutdown token is cancelled")
+            .expect("the gateway task must not panic");
+        result.expect("a shutdown on request is a clean exit");
+
+        assert!(
+            flush_count.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "a graceful gateway shutdown must flush its observer"
         );
     }
 
@@ -4815,6 +5083,11 @@ mod tests {
                 !body.contains("String::from_utf8_lossy("),
                 "{handler} must verify the bytes it parses"
             );
+            // Every handler runs the locked-channel gate for its own channel.
+            assert!(
+                body.contains(&format!("locked_channel_refusal(\"{channel}\")")),
+                "{handler} must run the locked-channel gate for its own channel"
+            );
         }
 
         // Idempotency moved into the shared hand-off (plan 313), so assert it
@@ -4993,6 +5266,63 @@ mod tests {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("Prometheus backend not enabled"));
+    }
+
+    /// A reload can switch `observability.backend` to prometheus, but the
+    /// running observer is the one built at startup. `/metrics` must say a
+    /// restart is needed instead of repeating the "set the backend" hint to an
+    /// operator who just set it.
+    #[tokio::test]
+    async fn metrics_endpoint_says_a_restart_is_needed_when_the_config_asks_for_prometheus() {
+        let mut config = Config::default();
+        config.observability.backend = "prometheus".to_string();
+        let state = AppState {
+            config: Arc::new(Mutex::new(config)),
+            config_fingerprint: Arc::new(Mutex::new("test".to_string())),
+            provider: Arc::new(MockProvider::default()),
+            model: "test-model".into(),
+            temperature: 0.0,
+            mem: Arc::new(MockMemory),
+            memory_search_mode: Arc::new("keyword".to_string()),
+
+            webhook_secret_hash: None,
+            pairing: Arc::new(PairingGuard::new(false, &[])),
+            trust_forwarded_headers: false,
+            rate_limiter: Arc::new(GatewayRateLimiter::new(100, 100, 100, 100)),
+            idempotency_store: Arc::new(IdempotencyStore::new(Duration::from_mins(5), 1000)),
+            whatsapp: None,
+            whatsapp_app_secret: None,
+            linq: None,
+            linq_signing_secret: None,
+            nextcloud_talk: None,
+            nextcloud_talk_webhook_secret: None,
+            whatsapp_pair_guard: crate::gateway::config_api::PairGuard::default(),
+            // The observer the process started with, built before the config
+            // asked for prometheus.
+            observer: Arc::new(crate::observability::NoopObserver),
+            webhook_routes: Arc::new(Vec::new()),
+            channel_bus: Arc::new(crate::channels::ChannelBus::default()),
+            ledger: None,
+            web_approvals: Arc::new(crate::security::PendingApprovals::default()),
+            mcp: Arc::new(crate::mcp::discover::McpPoolHandle::default()),
+            tools_factory: Arc::new(|_: &crate::config::Config| Vec::new()),
+            security: Arc::new(crate::security::SecurityPolicy::default()),
+            live_autonomy: Arc::default(),
+        };
+
+        let response = handle_metrics(State(state)).await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            text.contains("restart required to enable prometheus"),
+            "the body must say a restart is needed: {text}"
+        );
+        assert!(
+            !text.contains("Prometheus backend not enabled"),
+            "the generic hint is wrong once the config already asks for prometheus: {text}"
+        );
     }
 
     #[tokio::test]
@@ -5374,6 +5704,48 @@ mod tests {
         assert_eq!(&in_memory.gateway.paired_tokens[0], persisted);
     }
 
+    #[tokio::test]
+    async fn persist_pairing_tokens_keeps_env_supplied_knowledge_key() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _kb_key = crate::test_env::EnvGuard::set("KB_EMBEDDING_API_KEY", "rantaiclaw_test_key");
+        let temp = tempfile::tempdir().unwrap();
+        let config_path = temp.path().join("config.toml");
+
+        let mut config = Config::default();
+        config.config_path = config_path.clone();
+        config.workspace_dir = temp.path().join("workspace");
+        config.save().await.unwrap();
+        // The running config is built the way the gateway builds it: from the
+        // file plus the environment.
+        config.apply_env_overrides();
+        assert!(config.knowledge.enabled);
+
+        let guard = PairingGuard::new(true, &[]);
+        let code = guard.pairing_code().unwrap();
+        guard.try_pair(&code, "test_client").await.unwrap().unwrap();
+
+        let shared_config = Arc::new(Mutex::new(config));
+        persist_pairing_tokens(shared_config.clone(), &guard)
+            .await
+            .unwrap();
+
+        {
+            let running = shared_config.lock();
+            assert!(
+                running.knowledge.enabled,
+                "pairing must not drop the env-enabled knowledge base from the running config"
+            );
+            assert_eq!(
+                running.knowledge.embedding_api_key.as_deref(),
+                Some("rantaiclaw_test_key")
+            );
+        }
+
+        // The env value is never written to disk.
+        let saved = tokio::fs::read_to_string(config_path).await.unwrap();
+        assert!(!saved.contains("rantaiclaw_test_key"));
+    }
+
     /// Minimal `AppState` for the store-pairing test: a fresh pairing guard plus
     /// the smallest set of mocks. Only `pairing` and `config` matter here.
     fn store_pairing_test_state(config: Config) -> AppState {
@@ -5437,8 +5809,11 @@ mod tests {
         // channels/config) that mutate the same process-global env.
         let _g = crate::test_env::ENV_LOCK.blocking_lock();
         let home = tempfile::tempdir().unwrap();
-        let prev_home = std::env::var_os("HOME");
-        std::env::set_var("HOME", home.path());
+        // The guard restores the original HOME rather than unsetting it —
+        // removing it strips HOME from the whole test process, and every later
+        // test that reads the environment (e.g. shell_preserves_path_and_home)
+        // fails.
+        let _home = crate::test_env::HomeGuard::set(home.path());
 
         // Resolve the same profile root the handler will, and mint a "gateway"
         // code into its store. The handler consumes against the real wall clock,
@@ -5464,14 +5839,6 @@ mod tests {
             state.pairing.is_authenticated(&token),
             "issued token must authenticate against the guard"
         );
-
-        // Restore the original HOME rather than unsetting it — removing it
-        // strips HOME from the whole test process, and every later test that
-        // reads the environment (e.g. shell_preserves_path_and_home) fails.
-        match prev_home {
-            Some(h) => std::env::set_var("HOME", h),
-            None => std::env::remove_var("HOME"),
-        }
     }
 
     #[derive(Default)]
@@ -5665,6 +6032,74 @@ mod tests {
     const WEBHOOK_SOUL_CANARY: &str = "bot-soul-canary-63e1";
     const RECALL_CALL: &str = "<tool_call>\n{\"name\":\"memory_recall\",\"arguments\":{\"query\":\"lantern\"}}\n</tool_call>";
 
+    /// Why a provider failed a turn.
+    #[derive(Clone, Copy)]
+    enum ProviderFailure {
+        /// The provider rejected the credential it was sent: the marker the
+        /// gateway classifies as a provider-auth failure.
+        RejectedCredential,
+        /// The provider failed for a reason of its own.
+        ServerFault,
+    }
+
+    /// A provider whose every turn fails, so a test can drive a door with the
+    /// failure a real provider would produce.
+    struct FailingProvider {
+        failure: ProviderFailure,
+    }
+
+    impl FailingProvider {
+        /// The provider refused the credential it was sent.
+        fn rejecting_the_credential() -> Self {
+            Self {
+                failure: ProviderFailure::RejectedCredential,
+            }
+        }
+
+        /// The provider failed for a reason that is not the credential.
+        fn failing_outright() -> Self {
+            Self {
+                failure: ProviderFailure::ServerFault,
+            }
+        }
+
+        /// The error the turn fails with. The rejected-credential case carries
+        /// the SAME marker the provider wrapper raises, so the gateway has one
+        /// classifier and not a second one.
+        fn error(&self) -> anyhow::Error {
+            match self.failure {
+                ProviderFailure::RejectedCredential => anyhow::Error::new(
+                    crate::providers::provider_auth::ProviderAuthError::new("test-provider", 401),
+                ),
+                ProviderFailure::ServerFault => {
+                    anyhow::anyhow!("the provider failed for a reason of its own")
+                }
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for FailingProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: f64,
+        ) -> anyhow::Result<String> {
+            Err(self.error())
+        }
+
+        async fn chat_with_history(
+            &self,
+            _messages: &[crate::providers::ChatMessage],
+            _model: &str,
+            _temperature: f64,
+        ) -> anyhow::Result<String> {
+            Err(self.error())
+        }
+    }
+
     /// A model asking to read an owner file through `file_read`.
     fn read_call(path: &str) -> String {
         format!(
@@ -5722,10 +6157,19 @@ mod tests {
         (run.system, run.rest)
     }
 
-    /// The same drive, keeping the store and the workspace so a test reads what
-    /// the turn left in them. The tools are the real `memory_recall`,
-    /// `memory_store`, `memory_forget` and `file_read`.
-    async fn webhook_door_run(trigger: bool, all_view: bool, tool_call: &str) -> WebhookRun {
+    /// Drives a webhook door over a store that holds a note about the lantern,
+    /// owner files in the workspace, and the real `memory_recall` tool. Returns
+    /// the response the caller would receive, the store and the workspace the
+    /// turn ran against. With `all_view` the handler runs under the `All` view
+    /// as a control; a webhook does not set a view itself.
+    ///
+    /// The provider is the caller's, so a test can drive the door with a
+    /// provider that answers and with one that fails.
+    async fn webhook_door_answer(
+        trigger: bool,
+        all_view: bool,
+        provider: Arc<dyn Provider>,
+    ) -> (axum::response::Response, Arc<dyn Memory>, tempfile::TempDir) {
         let (_env, _audit) = crate::test_env::redirect_audit_temp().await;
         let home = tempfile::tempdir().expect("temp home");
         let _home = crate::test_env::HomeGuard::set(home.path());
@@ -5757,9 +6201,6 @@ mod tests {
             .unwrap();
         let memory: Arc<dyn Memory> = Arc::new(sqlite);
         let kept_memory = Arc::clone(&memory);
-
-        let provider_impl = Arc::new(RecallingProvider::new(tool_call.to_string()));
-        let provider: Arc<dyn Provider> = provider_impl.clone();
         let tools_memory = Arc::clone(&memory);
         let mut config = Config {
             workspace_dir: workspace.path().to_path_buf(),
@@ -5830,7 +6271,7 @@ mod tests {
         };
 
         let run = async {
-            let response = if trigger {
+            if trigger {
                 handle_trigger_webhook(
                     State(state),
                     test_connect_info(),
@@ -5851,17 +6292,28 @@ mod tests {
                 )
                 .await
                 .into_response()
-            };
-            assert_eq!(response.status(), StatusCode::OK);
+            }
         };
-        if all_view {
+        let response = if all_view {
             crate::memory::MEMORY_VIEW
                 .scope(crate::memory::MemoryView::All, run)
-                .await;
+                .await
         } else {
-            run.await;
-        }
+            run.await
+        };
 
+        (response, kept_memory, workspace)
+    }
+
+    /// The same drive, keeping the store and the workspace so a test reads what
+    /// the turn left in them. The tools are the real `memory_recall`,
+    /// `memory_store`, `memory_forget` and `file_read`.
+    async fn webhook_door_run(trigger: bool, all_view: bool, tool_call: &str) -> WebhookRun {
+        let provider_impl = Arc::new(RecallingProvider::new(tool_call.to_string()));
+        let provider: Arc<dyn Provider> = provider_impl.clone();
+        let (response, memory, workspace) = webhook_door_answer(trigger, all_view, provider).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
         let seen = provider_impl.seen.lock().clone();
         assert_eq!(seen.len(), 2, "one tool round, then the answer");
         let flat = |keep_system: bool| {
@@ -5875,7 +6327,7 @@ mod tests {
         WebhookRun {
             system: flat(true),
             rest: flat(false),
-            memory: kept_memory,
+            memory,
             workspace,
         }
     }
@@ -5912,6 +6364,74 @@ mod tests {
         );
         assert!(!system.contains(WEBHOOK_USER_CANARY), "{system}");
         assert!(!system.contains(WEBHOOK_MEMORY_CANARY), "{system}");
+    }
+
+    /// The body a door answered, as text.
+    async fn door_body(response: axum::response::Response) -> String {
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    /// A provider that rejected the credential is a 502, not a 500: the
+    /// gateway worked and the upstream refused the key. The answer names the
+    /// provider and the status, and carries neither the upstream body nor the
+    /// key.
+    #[tokio::test]
+    async fn the_webhook_door_answers_502_when_the_provider_rejects_the_credential() {
+        let (response, _memory, _workspace) = webhook_door_answer(
+            false,
+            false,
+            Arc::new(FailingProvider::rejecting_the_credential()),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = door_body(response).await;
+        assert!(body.contains("provider_auth_failed"), "{body}");
+        assert!(body.contains("test-provider"), "{body}");
+        assert!(body.contains("401"), "{body}");
+    }
+
+    /// The trigger door answers the same failure the same way.
+    #[tokio::test]
+    async fn the_trigger_webhook_door_answers_502_when_the_provider_rejects_the_credential() {
+        let (response, _memory, _workspace) = webhook_door_answer(
+            true,
+            false,
+            Arc::new(FailingProvider::rejecting_the_credential()),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = door_body(response).await;
+        assert!(body.contains("provider_auth_failed"), "{body}");
+        assert!(body.contains("test-provider"), "{body}");
+        assert!(body.contains("401"), "{body}");
+    }
+
+    /// The control: a provider that failed for a reason of its own is still a
+    /// 500, so the 502 above is the credential and not the failure.
+    #[tokio::test]
+    async fn the_webhook_door_answers_500_when_the_provider_fails_outright() {
+        let (response, _memory, _workspace) =
+            webhook_door_answer(false, false, Arc::new(FailingProvider::failing_outright())).await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = door_body(response).await;
+        assert!(body.contains("LLM request failed"), "{body}");
+        assert!(!body.contains("provider_auth_failed"), "{body}");
+    }
+
+    /// The same control on the trigger door.
+    #[tokio::test]
+    async fn the_trigger_webhook_door_answers_500_when_the_provider_fails_outright() {
+        let (response, _memory, _workspace) =
+            webhook_door_answer(true, false, Arc::new(FailingProvider::failing_outright())).await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = door_body(response).await;
+        assert!(body.contains("Trigger execution failed"), "{body}");
+        assert!(!body.contains("provider_auth_failed"), "{body}");
     }
 
     /// The tool-level counterpart: a webhook turn has no view, so `file_read`
@@ -7751,7 +8271,7 @@ mod tests {
     // Handler-level authentication — the boundary itself, not the
     // signature function.
     //
-    // `tests/whatsapp_webhook_security.rs` asserted the signature helper eight
+    // `tests/it/whatsapp_webhook_security.rs` asserted the signature helper eight
     // ways and never invoked a handler: deleting the fail-closed 401 and the
     // signature check left every one of those tests passing while the endpoint
     // became unauthenticated. These call the handlers.
@@ -8024,8 +8544,8 @@ mod tests {
     }
 
     /// A correct signature → 200 on a usable route, and a refusal on a locked
-    /// one. The turn does not run here at all: since plan 313 the handler only
-    /// queues the message, so the provider counter is not the oracle on this
+    /// one. The turn does not run here at all: the handler only queues the
+    /// message, so the provider counter is not the oracle on this
     /// path — the rejection cases above are where it carries the meaning.
     #[tokio::test]
     async fn a_valid_signature_is_accepted_on_a_usable_route_and_refused_on_a_locked_one() {

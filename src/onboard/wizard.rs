@@ -10,6 +10,7 @@ use crate::config::{
 use crate::memory::{
     default_memory_backend_key, memory_backend_profile, selectable_memory_backends,
 };
+use crate::onboard::connection_failure::{print_connection_failure, ConnectionFailure};
 use crate::onboard::ui;
 use crate::providers::{
     canonical_china_provider_name, is_glm_alias, is_glm_cn_alias, is_minimax_alias,
@@ -767,6 +768,15 @@ fn memory_config_defaults_for_backend(backend: &str) -> MemoryConfig {
     }
 }
 
+/// Refuse a credential value that names a removed login, so setup never saves
+/// the placeholder as an API key. The error carries the replacement.
+fn refuse_removed_credential(credential: &str) -> Result<()> {
+    if let Some(refusal) = crate::providers::removed_login::removed_credential_refusal(credential) {
+        bail!("{refusal}");
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 pub async fn run_quick_setup(
     credential_override: Option<&str>,
@@ -775,6 +785,17 @@ pub async fn run_quick_setup(
     memory_backend: Option<&str>,
     force: bool,
 ) -> Result<Config> {
+    // A removed login name builds (a refusing provider), so nothing later in
+    // this function would catch it. Refuse before anything is written.
+    if let Some(refusal) = provider.and_then(crate::providers::removed_login_refusal) {
+        bail!("{refusal}");
+    }
+    // The same login can arrive as the credential (`--api-key qwen-oauth`), a
+    // placeholder that would be stored as if it were a key.
+    if let Some(credential) = credential_override {
+        refuse_removed_credential(credential)?;
+    }
+
     println!("{}", style(BANNER).cyan().bold());
     println!(
         "  {}",
@@ -2440,6 +2461,17 @@ pub enum StaleCacheReason {
     ProviderReturnedEmpty,
 }
 
+/// The line `run_models_refresh` prints after a live fetch. The gateway's
+/// refresh route reaches it too, and stdout is the daemon's journal, which the
+/// tracing writer's URL redaction does not cover, so the id goes out without
+/// its userinfo or query.
+fn refreshed_models_line(provider_name: &str, count: usize) -> String {
+    format!(
+        "Refreshed '{}' model cache with {count} models.",
+        crate::providers::without_userinfo_and_query(provider_name)
+    )
+}
+
 pub fn run_models_refresh(
     config: &Config,
     provider_override: Option<&str>,
@@ -2499,11 +2531,7 @@ pub fn run_models_refresh(
     match fetch_live_models_for_provider(&provider_name, &api_key, provider_api_url) {
         Ok(models) if !models.is_empty() => {
             cache_live_models_for_provider(&config.workspace_dir, &provider_name, &models)?;
-            println!(
-                "Refreshed '{}' model cache with {} models.",
-                provider_name,
-                models.len()
-            );
+            println!("{}", refreshed_models_line(&provider_name, models.len()));
             let count = models.len();
             print_model_preview(&models);
             Ok(ModelRefreshOutcome::FetchedLive { count })
@@ -2523,7 +2551,10 @@ pub fn run_models_refresh(
                 });
             }
 
-            anyhow::bail!("Provider '{}' returned an empty model list", provider_name)
+            anyhow::bail!(
+                "Provider '{}' returned an empty model list",
+                crate::providers::without_userinfo_and_query(&provider_name)
+            )
         }
         Err(error) => {
             if let Some(stale_cache) =
@@ -2531,7 +2562,7 @@ pub fn run_models_refresh(
             {
                 println!(
                     "Live refresh failed ({}). Falling back to stale cache (updated {} ago):",
-                    error,
+                    crate::logging::redact_urls(&error.to_string()),
                     humanize_age(stale_cache.age_secs)
                 );
                 print_model_preview(&stale_cache.models);
@@ -2925,6 +2956,7 @@ pub(crate) fn setup_provider(
             style(&model).green()
         );
 
+        refuse_removed_credential(&api_key)?;
         return Ok((provider_name, api_key, model, None));
     }
 
@@ -3324,6 +3356,7 @@ pub(crate) fn setup_provider(
         style(&model).green()
     );
 
+    refuse_removed_credential(&api_key)?;
     Ok((provider_name.to_string(), api_key, model, provider_api_url))
 }
 
@@ -3832,8 +3865,7 @@ pub(crate) fn setup_channels(existing: ChannelsConfig) -> Result<ChannelsConfig>
                 let thread_result = std::thread::spawn(move || {
                     let client = reqwest::blocking::Client::new();
                     let url = format!("https://api.telegram.org/bot{token_clone}/getMe");
-                    let resp = client.get(&url).send()?;
-                    let ok = resp.status().is_success();
+                    let resp = ConnectionFailure::require_success(client.get(&url).send()?)?;
                     let data: serde_json::Value = resp.json().unwrap_or_default();
                     let bot_name = data
                         .get("result")
@@ -3841,21 +3873,18 @@ pub(crate) fn setup_channels(existing: ChannelsConfig) -> Result<ChannelsConfig>
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("unknown")
                         .to_string();
-                    Ok::<_, reqwest::Error>((ok, bot_name))
+                    Ok::<_, ConnectionFailure>(bot_name)
                 })
                 .join();
-                match thread_result {
-                    Ok(Ok((true, bot_name))) => {
+                match ConnectionFailure::joined(thread_result) {
+                    Ok(bot_name) => {
                         println!(
                             "\r  {} Connected as @{bot_name}        ",
                             style("✅").green().bold()
                         );
                     }
-                    _ => {
-                        println!(
-                            "\r  {} Connection failed — check your token and try again",
-                            style("❌").red().bold()
-                        );
+                    Err(failure) => {
+                        print_connection_failure("bot token", &failure);
                         continue;
                     }
                 }
@@ -3930,32 +3959,30 @@ pub(crate) fn setup_channels(existing: ChannelsConfig) -> Result<ChannelsConfig>
                 let token_clone = token.clone();
                 let thread_result = std::thread::spawn(move || {
                     let client = reqwest::blocking::Client::new();
-                    let resp = client
-                        .get("https://discord.com/api/v10/users/@me")
-                        .header("Authorization", format!("Bot {token_clone}"))
-                        .send()?;
-                    let ok = resp.status().is_success();
+                    let resp = ConnectionFailure::require_success(
+                        client
+                            .get("https://discord.com/api/v10/users/@me")
+                            .header("Authorization", format!("Bot {token_clone}"))
+                            .send()?,
+                    )?;
                     let data: serde_json::Value = resp.json().unwrap_or_default();
                     let bot_name = data
                         .get("username")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("unknown")
                         .to_string();
-                    Ok::<_, reqwest::Error>((ok, bot_name))
+                    Ok::<_, ConnectionFailure>(bot_name)
                 })
                 .join();
-                match thread_result {
-                    Ok(Ok((true, bot_name))) => {
+                match ConnectionFailure::joined(thread_result) {
+                    Ok(bot_name) => {
                         println!(
                             "\r  {} Connected as {bot_name}        ",
                             style("✅").green().bold()
                         );
                     }
-                    _ => {
-                        println!(
-                            "\r  {} Connection failed — check your token and try again",
-                            style("❌").red().bold()
-                        );
+                    Err(failure) => {
+                        print_connection_failure("bot token", &failure);
                         continue;
                     }
                 }
@@ -4034,11 +4061,12 @@ pub(crate) fn setup_channels(existing: ChannelsConfig) -> Result<ChannelsConfig>
                 let token_clone = token.clone();
                 let thread_result = std::thread::spawn(move || {
                     let client = reqwest::blocking::Client::new();
-                    let resp = client
-                        .get("https://slack.com/api/auth.test")
-                        .bearer_auth(&token_clone)
-                        .send()?;
-                    let ok = resp.status().is_success();
+                    let resp = ConnectionFailure::require_success(
+                        client
+                            .get("https://slack.com/api/auth.test")
+                            .bearer_auth(&token_clone)
+                            .send()?,
+                    )?;
                     let data: serde_json::Value = resp.json().unwrap_or_default();
                     let api_ok = data
                         .get("ok")
@@ -4054,25 +4082,22 @@ pub(crate) fn setup_channels(existing: ChannelsConfig) -> Result<ChannelsConfig>
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("unknown error")
                         .to_string();
-                    Ok::<_, reqwest::Error>((ok, api_ok, team, err))
+                    Ok::<_, ConnectionFailure>((api_ok, team, err))
                 })
                 .join();
-                match thread_result {
-                    Ok(Ok((true, true, team, _))) => {
+                match ConnectionFailure::joined(thread_result) {
+                    Ok((true, team, _)) => {
                         println!(
                             "\r  {} Connected to workspace: {team}        ",
                             style("✅").green().bold()
                         );
                     }
-                    Ok(Ok((true, false, _, err))) => {
+                    Ok((false, _, err)) => {
                         println!("\r  {} Slack error: {err}", style("❌").red().bold());
                         continue;
                     }
-                    _ => {
-                        println!(
-                            "\r  {} Connection failed — check your token",
-                            style("❌").red().bold()
-                        );
+                    Err(failure) => {
+                        print_connection_failure("bot token", &failure);
                         continue;
                     }
                 }
@@ -4230,15 +4255,12 @@ pub(crate) fn setup_channels(existing: ChannelsConfig) -> Result<ChannelsConfig>
                 let access_token_clone = access_token.clone();
                 let thread_result = std::thread::spawn(move || {
                     let client = reqwest::blocking::Client::new();
-                    let resp = client
-                        .get(format!("{hs_owned}/_matrix/client/v3/account/whoami"))
-                        .header("Authorization", format!("Bearer {access_token_clone}"))
-                        .send()?;
-                    let ok = resp.status().is_success();
-
-                    if !ok {
-                        return Ok::<_, reqwest::Error>((false, None, None));
-                    }
+                    let resp = ConnectionFailure::require_success(
+                        client
+                            .get(format!("{hs_owned}/_matrix/client/v3/account/whoami"))
+                            .header("Authorization", format!("Bearer {access_token_clone}"))
+                            .send()?,
+                    )?;
 
                     let payload: Value = match resp.json() {
                         Ok(payload) => payload,
@@ -4253,12 +4275,14 @@ pub(crate) fn setup_channels(existing: ChannelsConfig) -> Result<ChannelsConfig>
                         .and_then(|value| value.as_str())
                         .map(|value| value.to_string());
 
-                    Ok::<_, reqwest::Error>((true, user_id, device_id))
+                    Ok::<_, ConnectionFailure>((user_id, device_id))
                 })
                 .join();
 
-                let (detected_user_id, detected_device_id) = match thread_result {
-                    Ok(Ok((true, user_id, device_id))) => {
+                let (detected_user_id, detected_device_id) = match ConnectionFailure::joined(
+                    thread_result,
+                ) {
+                    Ok((user_id, device_id)) => {
                         println!(
                             "\r  {} Connection verified        ",
                             style("✅").green().bold()
@@ -4273,11 +4297,8 @@ pub(crate) fn setup_channels(existing: ChannelsConfig) -> Result<ChannelsConfig>
 
                         (user_id, device_id)
                     }
-                    _ => {
-                        println!(
-                            "\r  {} Connection failed — check homeserver URL and token",
-                            style("❌").red().bold()
-                        );
+                    Err(failure) => {
+                        print_connection_failure("access token", &failure);
                         continue;
                     }
                 };
@@ -4525,28 +4546,27 @@ pub(crate) fn setup_channels(existing: ChannelsConfig) -> Result<ChannelsConfig>
                         "https://graph.facebook.com/v18.0/{}",
                         phone_number_id_clone.trim()
                     );
-                    let resp = client
-                        .get(&url)
-                        .header(
-                            "Authorization",
-                            format!("Bearer {}", access_token_clone.trim()),
-                        )
-                        .send()?;
-                    Ok::<_, reqwest::Error>(resp.status().is_success())
+                    ConnectionFailure::require_success(
+                        client
+                            .get(&url)
+                            .header(
+                                "Authorization",
+                                format!("Bearer {}", access_token_clone.trim()),
+                            )
+                            .send()?,
+                    )?;
+                    Ok::<_, ConnectionFailure>(())
                 })
                 .join();
-                match thread_result {
-                    Ok(Ok(true)) => {
+                match ConnectionFailure::joined(thread_result) {
+                    Ok(()) => {
                         println!(
                             "\r  {} Connected to WhatsApp API        ",
                             style("✅").green().bold()
                         );
                     }
-                    _ => {
-                        println!(
-                            "\r  {} Connection failed — check access token and phone number ID",
-                            style("❌").red().bold()
-                        );
+                    Err(failure) => {
+                        print_connection_failure("access token", &failure);
                         continue;
                     }
                 }
@@ -4609,28 +4629,27 @@ pub(crate) fn setup_channels(existing: ChannelsConfig) -> Result<ChannelsConfig>
                 let thread_result = std::thread::spawn(move || {
                     let client = reqwest::blocking::Client::new();
                     let url = "https://api.linqapp.com/api/partner/v3/phonenumbers";
-                    let resp = client
-                        .get(url)
-                        .header(
-                            "Authorization",
-                            format!("Bearer {}", api_token_clone.trim()),
-                        )
-                        .send()?;
-                    Ok::<_, reqwest::Error>(resp.status().is_success())
+                    ConnectionFailure::require_success(
+                        client
+                            .get(url)
+                            .header(
+                                "Authorization",
+                                format!("Bearer {}", api_token_clone.trim()),
+                            )
+                            .send()?,
+                    )?;
+                    Ok::<_, ConnectionFailure>(())
                 })
                 .join();
-                match thread_result {
-                    Ok(Ok(true)) => {
+                match ConnectionFailure::joined(thread_result) {
+                    Ok(()) => {
                         println!(
                             "\r  {} Connected to Linq API              ",
                             style("✅").green().bold()
                         );
                     }
-                    _ => {
-                        println!(
-                            "\r  {} Connection failed — check API token",
-                            style("❌").red().bold()
-                        );
+                    Err(failure) => {
+                        print_connection_failure("API token", &failure);
                         continue;
                     }
                 }
@@ -4874,18 +4893,17 @@ pub(crate) fn setup_channels(existing: ChannelsConfig) -> Result<ChannelsConfig>
                     .post("https://api.dingtalk.com/v1.0/gateway/connections/open")
                     .json(&body)
                     .send()
+                    .map_err(ConnectionFailure::from)
+                    .and_then(ConnectionFailure::require_success)
                 {
-                    Ok(resp) if resp.status().is_success() => {
+                    Ok(_) => {
                         println!(
                             "\r  {} DingTalk credentials verified        ",
                             style("✅").green().bold()
                         );
                     }
-                    _ => {
-                        println!(
-                            "\r  {} Connection failed — check your credentials",
-                            style("❌").red().bold()
-                        );
+                    Err(failure) => {
+                        print_connection_failure("credentials", &failure);
                         continue;
                     }
                 }
@@ -4940,8 +4958,10 @@ pub(crate) fn setup_channels(existing: ChannelsConfig) -> Result<ChannelsConfig>
                     .post("https://bots.qq.com/app/getAppAccessToken")
                     .json(&body)
                     .send()
+                    .map_err(ConnectionFailure::from)
+                    .and_then(ConnectionFailure::require_success)
                 {
-                    Ok(resp) if resp.status().is_success() => {
+                    Ok(resp) => {
                         let data: serde_json::Value = resp.json().unwrap_or_default();
                         if data.get("access_token").is_some() {
                             println!(
@@ -4956,11 +4976,8 @@ pub(crate) fn setup_channels(existing: ChannelsConfig) -> Result<ChannelsConfig>
                             continue;
                         }
                     }
-                    _ => {
-                        println!(
-                            "\r  {} Connection failed — check your credentials",
-                            style("❌").red().bold()
-                        );
+                    Err(failure) => {
+                        print_connection_failure("credentials", &failure);
                         continue;
                     }
                 }
@@ -5035,18 +5052,13 @@ pub(crate) fn setup_channels(existing: ChannelsConfig) -> Result<ChannelsConfig>
                     let client = reqwest::blocking::Client::builder()
                         .timeout(Duration::from_secs(8))
                         .connect_timeout(Duration::from_secs(4))
-                        .build()
-                        .map_err(|err| format!("failed to build HTTP client: {err}"))?;
+                        .build()?;
                     let body = serde_json::json!({
                         "app_id": app_id_clone,
                         "app_secret": app_secret_clone,
                     });
 
-                    let response = client
-                        .post(endpoint)
-                        .json(&body)
-                        .send()
-                        .map_err(|err| format!("request error: {err}"))?;
+                    let response = client.post(endpoint).json(&body).send()?;
 
                     let status = response.status();
                     let payload: Value = response.json().unwrap_or_default();
@@ -5054,41 +5066,36 @@ pub(crate) fn setup_channels(existing: ChannelsConfig) -> Result<ChannelsConfig>
                         .get("tenant_access_token")
                         .and_then(Value::as_str)
                         .is_some_and(|token| !token.trim().is_empty());
-
-                    if status.is_success() && has_token {
-                        return Ok::<(), String>(());
-                    }
-
                     let detail = payload
                         .get("msg")
                         .or_else(|| payload.get("message"))
                         .and_then(Value::as_str)
-                        .unwrap_or("unknown error");
+                        .map(str::to_string);
 
-                    Err(format!("auth rejected ({status}): {detail}"))
+                    if !status.is_success() {
+                        return Err(ConnectionFailure::Status {
+                            code: status.as_u16(),
+                            detail,
+                        });
+                    }
+                    if has_token {
+                        return Ok::<(), ConnectionFailure>(());
+                    }
+                    Err(ConnectionFailure::Reported(detail.unwrap_or_else(|| {
+                        "the response held no access token".to_string()
+                    })))
                 })
                 .join();
 
-                match thread_result {
-                    Ok(Ok(())) => {
+                match ConnectionFailure::joined(thread_result) {
+                    Ok(()) => {
                         println!(
                             "\r  {} Lark/Feishu credentials verified        ",
                             style("✅").green().bold()
                         );
                     }
-                    Ok(Err(reason)) => {
-                        println!(
-                            "\r  {} Connection failed — check your credentials",
-                            style("❌").red().bold()
-                        );
-                        println!("    {}", style(reason).dim());
-                        continue;
-                    }
-                    Err(_) => {
-                        println!(
-                            "\r  {} Connection failed — check your credentials",
-                            style("❌").red().bold()
-                        );
+                    Err(failure) => {
+                        print_connection_failure("app credentials", &failure);
                         continue;
                     }
                 }
@@ -6348,15 +6355,17 @@ mod tests {
     #[test]
     fn env_key_present_treats_empty_as_absent() {
         // Unique var name so this never clobbers a real provider key nor races
-        // another test reading the same variable.
+        // another test reading the same variable. The crate lock is held for
+        // every write, and each guard restores the previous value on drop.
+        let _env = crate::test_env::ENV_LOCK.blocking_lock();
         let var = "RANTAICLAW_TEST_ENV_KEY_PRESENT";
-        std::env::set_var(var, "");
+        let _empty = crate::test_env::EnvGuard::set(var, "");
         assert!(!env_key_present(var), "empty string must be absent");
-        std::env::set_var(var, "   ");
+        let _whitespace = crate::test_env::EnvGuard::set(var, "   ");
         assert!(!env_key_present(var), "whitespace-only must be absent");
-        std::env::set_var(var, "sk-real");
+        let _real = crate::test_env::EnvGuard::set(var, "sk-real");
         assert!(env_key_present(var), "a real value must be present");
-        std::env::remove_var(var);
+        let _unset = crate::test_env::EnvGuard::unset(var);
         assert!(!env_key_present(var), "unset must be absent");
     }
 
@@ -6493,6 +6502,91 @@ mod tests {
         assert!(config_raw.contains("default_model = \"custom-model-946\""));
     }
 
+    /// A removed login name builds (a refusing provider), so a build check
+    /// cannot catch it. Quick setup refuses it, names the replacement, and
+    /// writes nothing.
+    #[tokio::test]
+    async fn quick_setup_refuses_a_removed_login_provider_and_writes_nothing() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = TempDir::new().unwrap();
+        let _home = pin_home(&tmp);
+        let cfg_dir = tmp.path().join("cfg");
+        let _dir = crate::test_env::EnvGuard::set("RANTAICLAW_CONFIG_DIR", &cfg_dir);
+        let _ws = crate::test_env::EnvGuard::unset("RANTAICLAW_WORKSPACE");
+
+        for name in ["codex", "copilot", "qwen-oauth", "minimax-oauth"] {
+            let err = run_quick_setup(Some("sk-unused"), Some(name), None, Some("sqlite"), false)
+                .await
+                .expect_err("a removed login must not be saved as the provider");
+            let expected = crate::providers::removed_login_refusal(name)
+                .expect("the fixture name is a removed login");
+            assert!(
+                err.to_string().contains(expected),
+                "the error for {name:?} must carry the replacement text, got {err}"
+            );
+            assert!(
+                !cfg_dir.join("config.toml").exists(),
+                "a refused {name:?} must not write config.toml"
+            );
+        }
+
+        let codex_err = run_quick_setup(None, Some("codex"), None, Some("sqlite"), false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(codex_err.contains("openai") && codex_err.contains("OPENAI_API_KEY"));
+        assert!(
+            !cfg_dir.exists(),
+            "a refused name must not create the config directory"
+        );
+    }
+
+    /// A removed login can also arrive as the credential: `--api-key
+    /// qwen-oauth` is a placeholder, not a key. Quick setup refuses it for any
+    /// provider, including `qwen` itself and the default, names the
+    /// replacement, and writes nothing. A normal key is still saved.
+    #[tokio::test]
+    async fn quick_setup_refuses_a_removed_login_credential_and_writes_nothing() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let tmp = TempDir::new().unwrap();
+        let _home = pin_home(&tmp);
+        let cfg_dir = tmp.path().join("cfg");
+        let _dir = crate::test_env::EnvGuard::set("RANTAICLAW_CONFIG_DIR", &cfg_dir);
+        let _ws = crate::test_env::EnvGuard::unset("RANTAICLAW_WORKSPACE");
+
+        for (provider, credential) in [
+            (Some("qwen"), "qwen-oauth"),
+            (Some("openrouter"), "minimax-oauth"),
+            (None, "Qwen_Code"),
+        ] {
+            let err = run_quick_setup(Some(credential), provider, None, Some("sqlite"), false)
+                .await
+                .expect_err("a removed login credential must not be saved");
+            let expected = crate::providers::removed_login::removed_credential_refusal(credential)
+                .expect("the fixture value is a removed login credential");
+            assert!(
+                err.to_string().contains(expected),
+                "the error for {credential:?} must carry the replacement text, got {err}"
+            );
+            assert!(
+                !cfg_dir.exists(),
+                "a refused {credential:?} must not create the config directory"
+            );
+        }
+
+        let config = run_quick_setup(
+            Some("sk-plain-unit-key"),
+            Some("openrouter"),
+            None,
+            Some("sqlite"),
+            false,
+        )
+        .await
+        .expect("a normal key is still saved");
+        assert!(config.config_path.exists());
+        assert_eq!(config.api_key.as_deref(), Some("sk-plain-unit-key"));
+    }
+
     #[tokio::test]
     async fn quick_setup_without_model_uses_provider_default_model() {
         let _env = crate::test_env::ENV_LOCK.lock().await;
@@ -6588,6 +6682,8 @@ mod tests {
     #[tokio::test]
     async fn quick_setup_writes_the_config_dir_the_loader_reads() {
         let _env = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
         let tmp = TempDir::new().unwrap();
         let _home = pin_home(&tmp);
         let config_dir = tmp.path().join("custom-config-dir");
@@ -8137,6 +8233,19 @@ mod tests {
         .unwrap()
         .expect("a read with the raw id finds the redacted entry");
         assert_eq!(cached.models, vec!["legacy-model-b".to_string()]);
+    }
+
+    #[test]
+    fn refreshed_models_line_drops_the_userinfo_and_query_of_a_custom_id() {
+        let line = refreshed_models_line("custom:http://user:secret@127.0.0.1:9/v1?key=abc", 3);
+        assert_eq!(
+            line,
+            "Refreshed 'custom:http://127.0.0.1:9/v1' model cache with 3 models."
+        );
+        assert_eq!(
+            refreshed_models_line("openrouter", 2),
+            "Refreshed 'openrouter' model cache with 2 models."
+        );
     }
 
     #[test]

@@ -1151,11 +1151,13 @@ mod tests {
         use crate::security::pairing_store;
 
         let _guard = crate::test_env::ENV_LOCK.lock().await;
+        // The shared resource: the process-global proxy client cache.
+        let _proxy_state = crate::test_proxy::PROXY_STATE_LOCK.lock().await;
         let dir = tempfile::TempDir::new().unwrap();
         let root = dir.path();
 
-        std::env::set_var("RANTAICLAW_CONFIG_DIR", root);
-        std::env::remove_var("RANTAICLAW_WORKSPACE");
+        let _config_dir = crate::test_env::EnvGuard::set("RANTAICLAW_CONFIG_DIR", root);
+        let _workspace = crate::test_env::EnvGuard::unset("RANTAICLAW_WORKSPACE");
 
         // Seed a config with an imessage section so apply_pairing has a target.
         {
@@ -1200,7 +1202,5 @@ mod tests {
             owners.contains(&"user@icloud.com".to_string()),
             "owners: {owners:?}"
         );
-
-        std::env::remove_var("RANTAICLAW_CONFIG_DIR");
     }
 }

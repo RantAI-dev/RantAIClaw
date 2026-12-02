@@ -191,6 +191,43 @@ pub trait CommandHandler: Send + Sync {
     fn execute(&self, args: &str, ctx: &mut TuiContext) -> Result<CommandResult>;
 }
 
+/// Commands that ignore their argument and whose usage is the bare name.
+///
+/// A command that takes an argument stays off it: its name is completed and
+/// the composer waits for the argument. `/insights`, `/continue` and `/help`
+/// are absent on purpose, they read an argument (`/help` an optional command
+/// name). A test checks that every name here is registered and shows no
+/// arguments in its usage, so the list cannot drift from the handlers.
+const NO_ARGUMENT_COMMANDS: &[&str] = &[
+    "allowlist",
+    "calls",
+    "channels",
+    "doctor",
+    "mcp",
+    "new",
+    "quit",
+    "retry",
+    "status",
+    "stop",
+    "undo",
+    "usage",
+];
+
+/// The subset of [`NO_ARGUMENT_COMMANDS`] that only reads: it reports what it
+/// finds and changes nothing. Only these may run on a single Enter on a typed
+/// prefix. The rest — `/new`, `/quit`, `/retry`, `/stop` and `/undo` — change
+/// or end the conversation, so a prefix for one of them only completes the
+/// name, and the command waits for a second Enter on the fully typed name.
+const READ_ONLY_NO_ARGUMENT_COMMANDS: &[&str] = &[
+    "allowlist",
+    "calls",
+    "channels",
+    "doctor",
+    "mcp",
+    "status",
+    "usage",
+];
+
 /// Registry of all available commands
 pub struct CommandRegistry {
     commands: HashMap<String, Box<dyn CommandHandler>>,
@@ -256,6 +293,31 @@ impl CommandRegistry {
             self.aliases.insert(alias.to_string(), name.clone());
         }
         self.commands.insert(name, handler);
+    }
+
+    /// The registered command a typed name stands for: an alias resolves to
+    /// the canonical command it stands for, anything else stands for itself.
+    fn canonical_name(&self, name: &str) -> String {
+        let name = name.trim_start_matches('/').to_lowercase();
+        self.aliases.get(&name).cloned().unwrap_or(name)
+    }
+
+    /// Whether `name` (with or without the leading `/`) is a registered command,
+    /// or an alias of one, that takes no argument. Skill rows and unknown names
+    /// are `false`: Enter on those only completes the name.
+    pub fn takes_no_argument(&self, name: &str) -> bool {
+        let canonical = self.canonical_name(name);
+        self.commands.contains_key(&canonical) && NO_ARGUMENT_COMMANDS.contains(&canonical.as_str())
+    }
+
+    /// Whether `name` (with or without the leading `/`) is a registered
+    /// command, or an alias of one, that only reads state: it reports what it
+    /// finds and changes nothing. An alias takes the canonical command's
+    /// answer, so an alias of a read-only command is read-only too.
+    pub fn is_read_only_command(&self, name: &str) -> bool {
+        let canonical = self.canonical_name(name);
+        self.commands.contains_key(&canonical)
+            && READ_ONLY_NO_ARGUMENT_COMMANDS.contains(&canonical.as_str())
     }
 
     pub fn dispatch(&self, input: &str, ctx: &mut TuiContext) -> Result<CommandResult> {
@@ -487,6 +549,89 @@ mod tests {
 
         let result = registry.dispatch("/exit", &mut ctx).unwrap();
         assert!(matches!(result, CommandResult::Quit));
+    }
+
+    #[test]
+    fn takes_no_argument_resolves_aliases_and_rejects_argument_commands() {
+        let registry = CommandRegistry::new();
+        assert!(registry.takes_no_argument("/quit"));
+        assert!(registry.takes_no_argument("quit"));
+        assert!(
+            registry.takes_no_argument("/exit"),
+            "an alias takes the canonical command's answer"
+        );
+        assert!(registry.takes_no_argument("/clear"));
+        assert!(!registry.takes_no_argument("/model"));
+        assert!(!registry.takes_no_argument("/insights"));
+        assert!(!registry.takes_no_argument("/continue"));
+        assert!(
+            !registry.takes_no_argument("/some-installed-skill"),
+            "a skill row or unknown name only completes"
+        );
+    }
+
+    #[test]
+    fn no_argument_list_names_registered_commands_without_arguments() {
+        let registry = CommandRegistry::new();
+        for name in NO_ARGUMENT_COMMANDS
+            .iter()
+            .chain(READ_ONLY_NO_ARGUMENT_COMMANDS)
+        {
+            let handler = registry
+                .commands
+                .get(*name)
+                .unwrap_or_else(|| panic!("`{name}` is listed but not registered"));
+            assert_eq!(
+                handler.usage().trim_start_matches('/'),
+                *name,
+                "`{name}` is listed as taking no argument but its usage shows one"
+            );
+        }
+        for name in READ_ONLY_NO_ARGUMENT_COMMANDS {
+            assert!(
+                NO_ARGUMENT_COMMANDS.contains(name),
+                "`{name}` is read-only but is not a no-argument command"
+            );
+        }
+    }
+
+    /// A handler standing in for a read-only command, with an alias of its
+    /// own, so the read-only lookup can be asked about the alias.
+    struct ReadOnlyProbe;
+
+    impl CommandHandler for ReadOnlyProbe {
+        fn name(&self) -> &str {
+            "status"
+        }
+        fn aliases(&self) -> Vec<&str> {
+            vec!["st"]
+        }
+        fn description(&self) -> &str {
+            "probe"
+        }
+        fn execute(&self, _args: &str, _ctx: &mut TuiContext) -> Result<CommandResult> {
+            Ok(CommandResult::Message("probe".to_string()))
+        }
+    }
+
+    /// The read-only lookup resolves an alias to the command it stands for,
+    /// so an alias of a read-only command keeps its read-only standing.
+    #[test]
+    fn read_only_lookup_resolves_aliases_to_their_canonical_command() {
+        let mut registry = CommandRegistry::new();
+        registry.register(Box::new(ReadOnlyProbe));
+
+        assert!(registry.is_read_only_command("/status"));
+        assert!(
+            registry.is_read_only_command("/st"),
+            "an alias takes the canonical command's answer"
+        );
+        assert!(!registry.is_read_only_command("/undo"));
+        assert!(!registry.is_read_only_command("/exit"));
+        assert!(
+            !registry.is_read_only_command("/some-installed-skill"),
+            "a skill row or unknown name is not a read-only command"
+        );
     }
 
     #[test]
