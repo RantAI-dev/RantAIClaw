@@ -243,6 +243,11 @@ Image markers (``[IMAGE:<source>]``) reach the model as image parts on these pro
 - If `default_model` ends with `:cloud` while `api_url` is local or unset, config validation fails early with an actionable error.
 - Local Ollama model discovery intentionally excludes `:cloud` entries to avoid selecting cloud-only models in local mode.
 
+### LM Studio Notes
+
+- Provider ID: `lmstudio` (alias: `lm-studio`)
+- Default endpoint: `http://localhost:1234/v1`; when `api_url` is set, requests go to that base URL instead.
+
 ### llama.cpp Server Notes
 
 - Provider ID: `llamacpp` (alias: `llama.cpp`)

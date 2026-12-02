@@ -130,7 +130,12 @@ impl RigProvider {
     ) -> Result<Self> {
         let inner = match canonical_name {
             "anthropic" => {
-                let key = api_key.context("anthropic: ANTHROPIC_API_KEY required")?;
+                let key = api_key.ok_or_else(|| {
+                    anyhow::Error::new(super::provider_key_missing::ProviderKeyMissing::new(
+                        "anthropic",
+                        "ANTHROPIC_API_KEY",
+                    ))
+                })?;
                 let mut builder = anthropic::Client::builder().api_key(key);
                 if let Some(url) = api_url {
                     builder = builder.base_url(url);
@@ -139,7 +144,12 @@ impl RigProvider {
                 RigClient::Anthropic(client)
             }
             "openai" => {
-                let key = api_key.context("openai: OPENAI_API_KEY required")?;
+                let key = api_key.ok_or_else(|| {
+                    anyhow::Error::new(super::provider_key_missing::ProviderKeyMissing::new(
+                        "openai",
+                        "OPENAI_API_KEY",
+                    ))
+                })?;
                 let mut builder = openai::CompletionsClient::builder().api_key(key);
                 if let Some(url) = api_url {
                     builder = builder.base_url(url);
@@ -148,7 +158,12 @@ impl RigProvider {
                 RigClient::OpenAi(client)
             }
             "gemini" => {
-                let key = api_key.context("gemini: GEMINI_API_KEY required")?;
+                let key = api_key.ok_or_else(|| {
+                    anyhow::Error::new(super::provider_key_missing::ProviderKeyMissing::new(
+                        "gemini",
+                        "GEMINI_API_KEY",
+                    ))
+                })?;
                 let client = gemini::Client::builder()
                     .api_key(key)
                     .build()

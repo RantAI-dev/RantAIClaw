@@ -292,7 +292,12 @@ impl Provider for OpenAiProvider {
         temperature: f64,
     ) -> anyhow::Result<String> {
         let credential = self.credential.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
+            anyhow::Error::new(
+                crate::providers::provider_key_missing::ProviderKeyMissing::new(
+                    "openai",
+                    "OPENAI_API_KEY",
+                ),
+            )
         })?;
 
         let mut messages = Vec::new();
@@ -345,7 +350,12 @@ impl Provider for OpenAiProvider {
         temperature: f64,
     ) -> anyhow::Result<ProviderChatResponse> {
         let credential = self.credential.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
+            anyhow::Error::new(
+                crate::providers::provider_key_missing::ProviderKeyMissing::new(
+                    "openai",
+                    "OPENAI_API_KEY",
+                ),
+            )
         })?;
 
         let tools = Self::convert_tools(request.tools);
@@ -392,7 +402,12 @@ impl Provider for OpenAiProvider {
         temperature: f64,
     ) -> anyhow::Result<ProviderChatResponse> {
         let credential = self.credential.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
+            anyhow::Error::new(
+                crate::providers::provider_key_missing::ProviderKeyMissing::new(
+                    "openai",
+                    "OPENAI_API_KEY",
+                ),
+            )
         })?;
 
         let native_tools: Option<Vec<NativeToolSpec>> = if tools.is_empty() {
