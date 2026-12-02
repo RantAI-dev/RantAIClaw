@@ -32,6 +32,7 @@ pub mod ollama;
 pub mod openai;
 pub mod openrouter;
 pub(crate) mod provider_auth;
+pub(crate) mod provider_key_missing;
 pub mod reliable;
 pub(crate) mod removed_login;
 mod renewing_credential;
@@ -543,6 +544,19 @@ pub fn provider_auth_failure_sentence(error: &anyhow::Error) -> Option<String> {
     provider_auth::provider_auth_failure(error).map(provider_auth::ProviderAuthError::sentence)
 }
 
+/// The code a surface reports when a provider has no key to send.
+pub use provider_key_missing::PROVIDER_KEY_MISSING;
+
+/// What happened when the provider `error` ends in has no key configured:
+/// the provider id and the setting that supplies it, never a key value.
+/// `None` for any other failure.
+///
+/// The public door to the `provider_key_missing` module, for a caller that
+/// must answer this failure differently from a server fault.
+pub fn provider_key_missing_sentence(error: &anyhow::Error) -> Option<String> {
+    provider_key_missing::provider_key_missing(error).map(|e| e.sentence())
+}
+
 /// The base provider a `<base>-custom:<url>` name is an endpoint of, e.g.
 /// `anthropic-custom:http://…` → `anthropic`. `None` for any other name. The
 /// `custom:` prefix is not a base-custom name (it has no base), and is left to
@@ -767,7 +781,10 @@ pub fn refused_credential(name: &str, config_key: Option<&str>) -> Option<&'stat
 /// It names the provider string the operator typed and the variable that fixes
 /// it, so an `anthropic-custom:<url>` is not reported as `anthropic`.
 fn anthropic_missing_credential_error(name: &str) -> anyhow::Error {
-    anyhow::anyhow!("{name}: no credential found — set ANTHROPIC_API_KEY or store a key in config")
+    anyhow::Error::new(provider_key_missing::ProviderKeyMissing::new(
+        name,
+        "ANTHROPIC_API_KEY",
+    ))
 }
 
 /// The provider that refuses every request, for an Anthropic-family credential
@@ -3280,10 +3297,10 @@ pub(crate) mod tests {
     }
 
     /// A fallback with no key anywhere: the chain still builds (the constructor
-    /// accepts a missing key) and the call fails with the existing refusal, so
-    /// the chain reports the same aggregate failure as before.
+    /// accepts a missing key) and the call fails with the missing-key type the
+    /// keyless fallback produced, instead of the aggregate that buried it.
     #[tokio::test]
-    async fn fallback_without_any_key_fails_the_chain_as_before() {
+    async fn fallback_without_any_key_fails_with_the_missing_key_type() {
         let _env = crate::test_env::ENV_LOCK.lock().await;
         let _scrub = crate::test_env::CredentialEnvScrub::new();
         let server = fake_chat_endpoint().await;
@@ -3298,8 +3315,12 @@ pub(crate) mod tests {
             .expect_err("no key anywhere must fail");
 
         assert!(
-            err.to_string().contains("All providers/models failed"),
-            "the chain must report the aggregate failure: {err}"
+            crate::providers::provider_key_missing::provider_key_missing(&err).is_some(),
+            "the chain must report the missing-key type: {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("All providers/models failed"),
+            "the aggregate must not bury the missing key: {err}"
         );
         assert!(
             authorization_headers(&server).await.is_empty(),
