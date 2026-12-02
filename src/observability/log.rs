@@ -183,6 +183,7 @@ mod tests {
 
     /// The log lines written for one `AgentStart` carrying `provider`.
     fn captured_agent_start(provider: &str) -> String {
+        let _capture = crate::test_capture::CAPTURE_LOCK.blocking_lock();
         let buffer = LogBuffer::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buffer.clone())

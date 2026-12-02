@@ -6784,15 +6784,16 @@ mod tests {
     }
 
     /// Everything the unknown-key warner logged for `toml_src`.
-    fn unknown_key_log(toml_src: &str) -> String {
+    async fn unknown_key_log(toml_src: &str) -> String {
         let raw: toml::Value = toml::from_str(toml_src).expect("fixture parses");
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         warn_on_unknown_config_keys(&raw, Path::new("/tmp/config.toml"));
         logs.contents()
     }
 
-    fn assert_no_unknown_key_warning(toml_src: &str) {
-        let log = unknown_key_log(toml_src);
+    async fn assert_no_unknown_key_warning(toml_src: &str) {
+        let log = unknown_key_log(toml_src).await;
         assert!(
             !log.contains("unknown config key"),
             "expected no warning for:\n{toml_src}\ngot:\n{log}"
@@ -6801,13 +6802,13 @@ mod tests {
 
     #[test]
     async fn unknown_key_warning_names_the_full_path_of_a_nested_key() {
-        let log = unknown_key_log("[knowledge]\nretention_days = 30\n");
+        let log = unknown_key_log("[knowledge]\nretention_days = 30\n").await;
         assert!(
             log.contains("unknown config key `knowledge.retention_days`"),
             "got: {log}"
         );
 
-        let log = unknown_key_log("[gateway]\nfoo = 1\n");
+        let log = unknown_key_log("[gateway]\nfoo = 1\n").await;
         assert!(
             log.contains("unknown config key `gateway.foo`"),
             "got: {log}"
@@ -6816,7 +6817,7 @@ mod tests {
 
     #[test]
     async fn unknown_key_warning_suggests_a_sibling_at_the_same_depth() {
-        let log = unknown_key_log("[gateway]\nreqire_pairing = true\n");
+        let log = unknown_key_log("[gateway]\nreqire_pairing = true\n").await;
         assert!(
             log.contains("unknown config key `gateway.reqire_pairing`")
                 && log.contains("did you mean `require_pairing`?"),
@@ -6826,13 +6827,13 @@ mod tests {
 
     #[test]
     async fn unknown_key_warning_still_names_a_top_level_key_without_a_prefix() {
-        let log = unknown_key_log("[security.audit]\nenabled = true\n");
+        let log = unknown_key_log("[security.audit]\nenabled = true\n").await;
         assert!(log.contains("unknown config key `security`"), "got: {log}");
     }
 
     #[test]
     async fn unknown_key_warning_reaches_a_key_below_two_nested_tables() {
-        let log = unknown_key_log("[browser.computer_use]\nendpoinnt = \"x\"\n");
+        let log = unknown_key_log("[browser.computer_use]\nendpoinnt = \"x\"\n").await;
         assert!(
             log.contains("unknown config key `browser.computer_use.endpoinnt`"),
             "got: {log}"
@@ -6843,8 +6844,9 @@ mod tests {
     async fn unknown_key_warning_is_silent_for_a_known_channel_entry_and_names_a_typo_in_it() {
         assert_no_unknown_key_warning(
             "[channels_config.telegram]\nbot_token = \"t\"\nallowed_users = [\"u\"]\n",
-        );
-        let log = unknown_key_log("[channels_config.telegram]\nbot_tokn = \"t\"\n");
+        )
+        .await;
+        let log = unknown_key_log("[channels_config.telegram]\nbot_tokn = \"t\"\n").await;
         assert!(
             log.contains("unknown config key `channels_config.telegram.bot_tokn`"),
             "got: {log}"
@@ -6856,12 +6858,13 @@ mod tests {
         assert_no_unknown_key_warning(
             "[mcp_servers.anything]\ncommand = \"npx\"\nargs = [\"-y\"]\n\n\
              [mcp_servers.anything.env]\nANY_ENV_NAME = \"v\"\n",
-        );
+        )
+        .await;
     }
 
     #[test]
     async fn unknown_key_warning_names_a_typo_inside_an_mcp_server_entry() {
-        let log = unknown_key_log("[mcp_servers.foo]\ncommnad = \"x\"\n");
+        let log = unknown_key_log("[mcp_servers.foo]\ncommnad = \"x\"\n").await;
         assert!(
             log.contains("unknown config key `mcp_servers.foo.commnad`"),
             "got: {log}"
@@ -6882,16 +6885,18 @@ mod tests {
         // all — so the shape is proven to load before the warning is checked.
         let src = "[reliability.model_fallbacks]\n\"some/model\" = [\"other/model\"]\n";
         toml::from_str::<Config>(src).expect("the fixture is a config that loads");
-        assert_no_unknown_key_warning(src);
+        assert_no_unknown_key_warning(src).await;
     }
 
     #[test]
     async fn unknown_key_warning_walks_every_element_of_a_query_classification_rule_array() {
         assert_no_unknown_key_warning(
             "[[query_classification.rules]]\nhint = \"fast\"\nkeywords = [\"hi\"]\n",
-        );
+        )
+        .await;
         let log =
-            unknown_key_log("[[query_classification.rules]]\nhint = \"fast\"\nkwrods = [\"hi\"]\n");
+            unknown_key_log("[[query_classification.rules]]\nhint = \"fast\"\nkwrods = [\"hi\"]\n")
+                .await;
         assert!(
             log.contains("unknown config key `query_classification.rules[0].kwrods`"),
             "got: {log}"
@@ -6902,13 +6907,15 @@ mod tests {
     async fn unknown_key_warning_is_silent_for_provider_names_in_provider_api_keys() {
         assert_no_unknown_key_warning(
             "[provider_api_keys]\nsome-provider = \"k\"\nother = \"k\"\n",
-        );
+        )
+        .await;
     }
 
     #[test]
     async fn unknown_key_warning_is_silent_for_delegate_agent_names() {
-        assert_no_unknown_key_warning("[agents.researcher]\nprovider = \"p\"\nmodel = \"m\"\n");
-        let log = unknown_key_log("[agents.researcher]\nprovidr = \"p\"\n");
+        assert_no_unknown_key_warning("[agents.researcher]\nprovider = \"p\"\nmodel = \"m\"\n")
+            .await;
+        let log = unknown_key_log("[agents.researcher]\nprovidr = \"p\"\n").await;
         assert!(
             log.contains("unknown config key `agents.researcher.providr`"),
             "got: {log}"
@@ -6919,14 +6926,16 @@ mod tests {
     async fn unknown_key_warning_is_silent_for_gateway_agent_names() {
         assert_no_unknown_key_warning(
             "[gateway_agents.persona_a]\nprovider = \"p\"\nmodel = \"m\"\n",
-        );
+        )
+        .await;
     }
 
     #[test]
     async fn unknown_key_warning_is_silent_for_model_names_in_cost_prices() {
         assert_no_unknown_key_warning(
             "[cost.prices.\"some/model\"]\ninput_per_million = 1.0\noutput_per_million = 2.0\n",
-        );
+        )
+        .await;
     }
 
     #[test]
@@ -6936,8 +6945,9 @@ mod tests {
              [skills.entries.my-skill.env]\nANY_NAME = \"v\"\n\n\
              [skills.entries.my-skill.config]\nanything = 1\n\n\
              [skills.entries.my-skill.config.nested]\nalso_anything = \"x\"\n",
-        );
-        let log = unknown_key_log("[skills.entries.my-skill]\nenabld = true\n");
+        )
+        .await;
+        let log = unknown_key_log("[skills.entries.my-skill]\nenabld = true\n").await;
         assert!(
             log.contains("unknown config key `skills.entries.my-skill.enabld`"),
             "got: {log}"
@@ -6949,10 +6959,12 @@ mod tests {
         assert_no_unknown_key_warning(
             "[[model_routes]]\nhint = \"fast\"\nprovider = \"p\"\nmodel = \"m\"\n\n\
              [[embedding_routes]]\nhint = \"e\"\nprovider = \"p\"\nmodel = \"m\"\n",
-        );
+        )
+        .await;
         let log = unknown_key_log(
             "[[model_routes]]\nhint = \"a\"\n\n[[model_routes]]\nhint = \"b\"\nmodle = \"m\"\n",
-        );
+        )
+        .await;
         assert!(
             log.contains("unknown config key `model_routes[1].modle`"),
             "got: {log}"
@@ -6961,7 +6973,7 @@ mod tests {
             !log.contains("model_routes[0]"),
             "the first element is valid, got: {log}"
         );
-        let log = unknown_key_log("[[embedding_routes]]\ndimensoins = 3\n");
+        let log = unknown_key_log("[[embedding_routes]]\ndimensoins = 3\n").await;
         assert!(
             log.contains("unknown config key `embedding_routes[0].dimensoins`"),
             "got: {log}"
@@ -6974,6 +6986,7 @@ mod tests {
         // writes, at every depth, must be recognised.
         let raw =
             toml::Value::try_from(Config::default()).expect("default config serializes to toml");
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         warn_on_unknown_config_keys(&raw, Path::new("/tmp/config.toml"));
         let log = logs.contents();
@@ -6984,7 +6997,7 @@ mod tests {
     /// does not express aliases, so the walker must accept it by name.
     #[test]
     async fn unknown_key_warning_is_silent_for_the_composio_enable_alias() {
-        assert_no_unknown_key_warning("[composio]\nenable = true\n");
+        assert_no_unknown_key_warning("[composio]\nenable = true\n").await;
     }
 
     /// `[channels_config.email] poll_interval_secs` is a serde alias of
@@ -6993,7 +7006,7 @@ mod tests {
     /// name must not be warned about.
     #[test]
     async fn unknown_key_warning_is_silent_for_the_email_poll_interval_alias() {
-        assert_no_unknown_key_warning("[channels_config.email]\npoll_interval_secs = 60\n");
+        assert_no_unknown_key_warning("[channels_config.email]\npoll_interval_secs = 60\n").await;
     }
 
     /// Every `#[serde(alias = ...)]` on a type that sits at a config path is
@@ -7164,7 +7177,7 @@ mod tests {
                 }
                 (path, alias) => panic!("no fixture for the serde alias `{alias}` at `{path}`"),
             };
-            let log = unknown_key_log(fixture);
+            let log = unknown_key_log(fixture).await;
             assert!(
                 !log.contains("unknown config key"),
                 "serde alias `{alias}` at `{path}` is warned about: {log}"
@@ -11460,6 +11473,7 @@ default_model = "legacy-model"
     /// and why.
     #[tokio::test]
     async fn a_removed_provider_proxy_key_still_loads_with_a_warning() {
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (buffer, _guard) = capture_logs();
         let proxy = ProxyConfig {
             enabled: true,
@@ -13704,6 +13718,7 @@ default_model = "legacy-model"
         std::thread::sleep(std::time::Duration::from_millis(50));
         store_runtime_row(&workspace, "k", "fresh runtime text");
 
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         super::retry_unimported_markdown_imports(&workspace, false);
 
@@ -13983,6 +13998,7 @@ default_model = "legacy-model"
              [cost.prices.\"anthropic/claude-sonnet-4\"]\ninput = 3.0\noutput = 15.0\n\n\
              [cost.prices.\"openai/gpt-4\"]\ninput = 30.0\noutput = 60.0\n",
         );
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         let _config = Config::load_or_init().await.unwrap();
         let logged = logs.contents();
@@ -14020,6 +14036,7 @@ default_model = "legacy-model"
             "schema_version = 24\n\n[agent]\nmax_history_messages = 20\n\n\
              [cost]\nmax_tokens_per_day = 2000000\n",
         );
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         let _config = Config::load_or_init().await.unwrap();
         let logged = logs.contents();
@@ -14039,6 +14056,7 @@ default_model = "legacy-model"
              [cost.prices.\"anthropic/claude-sonnet-4\"]\n\
              input_per_million = 3.0\noutput_per_million = 15.0\n",
         );
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         let config = Config::load_or_init().await.unwrap();
         let logged = logs.contents();
@@ -14078,6 +14096,7 @@ default_model = "legacy-model"
         )
         .unwrap();
 
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         let _config = Config::load_or_init().await.unwrap();
 
@@ -14135,6 +14154,7 @@ default_model = "legacy-model"
         std::thread::sleep(std::time::Duration::from_millis(50));
         store_runtime_row(workspace, "k", "new");
 
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         let _second = Config::load_or_init().await.unwrap();
 
@@ -14272,6 +14292,7 @@ default_model = "legacy-model"
         // after the markdown files were copied.
         std::fs::write(workspace.join("memory").join("brain.db"), "not a database").unwrap();
 
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         let config = Config::load_or_init().await.unwrap();
 
@@ -14358,6 +14379,7 @@ default_model = "legacy-model"
             )
             .unwrap();
 
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let (logs, _guard) = capture_logs();
         super::import_markdown_memory_into_sqlite(&workspace).unwrap();
 

@@ -288,6 +288,7 @@ mod tests {
     }
 
     fn capture_tracing<R>(f: impl FnOnce() -> R) -> (R, String) {
+        let _capture = crate::test_capture::CAPTURE_LOCK.blocking_lock();
         let buffer = LogBuffer::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buffer.clone())

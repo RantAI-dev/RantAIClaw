@@ -3105,6 +3105,7 @@ mod tests {
             .with_ansi(false)
             .with_target(true)
             .finish();
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let _guard = tracing::subscriber::set_default(subscriber);
 
         refresh_working_config(
@@ -3192,6 +3193,7 @@ mod tests {
             .with_ansi(false)
             .with_target(true)
             .finish();
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let _guard = tracing::subscriber::set_default(subscriber);
 
         // First refresh against the boot file — fingerprint matches the

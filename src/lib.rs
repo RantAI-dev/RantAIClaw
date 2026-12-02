@@ -79,6 +79,8 @@ pub(crate) mod tasks;
 #[cfg(test)]
 mod test_autostart;
 #[cfg(test)]
+mod test_capture;
+#[cfg(test)]
 mod test_env;
 #[cfg(test)]
 mod test_proxy;

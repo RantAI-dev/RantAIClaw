@@ -4463,6 +4463,7 @@ mod tests {
             .with_max_level(tracing::Level::TRACE)
             .with_ansi(false)
             .finish();
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let _default = tracing::subscriber::set_default(subscriber);
 
         let Json(body) = provider_models_refresh(State(state), HeaderMap::new(), Path(provider_id))
@@ -4505,6 +4506,7 @@ mod tests {
             .with_max_level(tracing::Level::TRACE)
             .with_ansi(false)
             .finish();
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let _default = tracing::subscriber::set_default(subscriber);
 
         let Json(body) =
