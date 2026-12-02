@@ -1024,13 +1024,17 @@ fn create_provider_with_url_and_options(
             "Cohere", "https://api.cohere.com/compatibility", key, AuthStyle::Bearer,
         ))),
         "lmstudio" | "lm-studio" => {
+            let base_url = api_url
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("http://localhost:1234/v1");
             let lm_studio_key = key
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .unwrap_or("lm-studio");
             Ok(Box::new(OpenAiCompatibleProvider::new(
                 "LM Studio",
-                "http://localhost:1234/v1",
+                base_url,
                 Some(lm_studio_key),
                 AuthStyle::Bearer,
             )))
@@ -2333,6 +2337,64 @@ pub(crate) mod tests {
         assert!(create_provider("lmstudio", Some("key")).is_ok());
         assert!(create_provider("lm-studio", Some("key")).is_ok());
         assert!(create_provider("lmstudio", None).is_ok());
+    }
+
+    /// With no `api_url` override, LM Studio keeps its default base URL.
+    #[test]
+    fn factory_lmstudio_defaults_to_localhost_1234_without_override() {
+        let provider = create_provider("lmstudio", None).expect("built");
+        let lm_studio = provider
+            .test_as_any()
+            .and_then(|inner| inner.downcast_ref::<OpenAiCompatibleProvider>())
+            .expect("an LM Studio provider");
+        assert_eq!(lm_studio.base_url, "http://localhost:1234/v1");
+    }
+
+    /// An `api_url` override for LM Studio is where its requests go: with
+    /// the base set to the mock's address, the chat request reaches the
+    /// mock with the factory's default credential.
+    #[tokio::test]
+    async fn factory_lmstudio_uses_the_api_url_override() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop"
+                    }]
+                })),
+            )
+            .mount(&server)
+            .await;
+
+        let api_url = format!("{}/v1", server.uri());
+        let provider = create_provider_with_url("lmstudio", None, Some(&api_url)).expect("built");
+        let messages = [ChatMessage::user("read it")];
+        let response = provider
+            .chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                },
+                "mock-model",
+                0.0,
+            )
+            .await
+            .expect("the mock answers");
+        assert!(response.text.is_some(), "the mock matched and answered");
+
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 1, "exactly one request reached the mock");
+        let auth = requests[0]
+            .headers
+            .get("authorization")
+            .expect("the Authorization header is sent")
+            .to_str()
+            .expect("header is ascii");
+        assert_eq!(auth, "Bearer lm-studio", "the default credential is sent");
     }
 
     #[test]
