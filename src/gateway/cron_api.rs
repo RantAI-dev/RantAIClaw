@@ -530,6 +530,12 @@ async fn run_cron(
         let (status, body) = super::api_v1::provider_auth_failed_value(sentence);
         return Err((status, Json(body)));
     }
+    // A provider without a key answers 400 with the same code the chat routes
+    // use, naming the provider and the setting to fill in.
+    if let Some(sentence) = outcome.provider_key_missing_sentence {
+        let (status, body) = super::api_v1::provider_key_missing_value(sentence);
+        return Err((status, Json(body)));
+    }
     Ok(Json(
         json!({ "id": job.id, "success": outcome.success, "output": outcome.output }),
     ))

@@ -189,10 +189,13 @@ impl OpenAiCompatibleProvider {
             return renewing.current().await;
         }
         self.credential.clone().ok_or_else(|| {
-            anyhow::anyhow!(
-                "{} API key not set. Run `rantaiclaw onboard` or set the appropriate env var.",
-                self.name
-            )
+            // The display name is all this provider knows about itself: it
+            // holds no env-var knowledge, so no var name is guessed here.
+            // The name stands as both the provider and the setting read, and
+            // the sentence points at storing a key in config.
+            anyhow::Error::new(super::provider_key_missing::ProviderKeyMissing::new(
+                &self.name, &self.name,
+            ))
         })
     }
 
@@ -2280,7 +2283,7 @@ mod tests {
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("Venice API key not set"));
+            .contains("Venice: API key not set"));
     }
 
     /// A loopback port nothing listens on, so a request to it fails at connect.
@@ -3386,7 +3389,7 @@ mod tests {
         assert!(result
             .unwrap_err()
             .to_string()
-            .contains("TestProvider API key not set"));
+            .contains("TestProvider: API key not set"));
     }
 
     #[test]

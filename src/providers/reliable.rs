@@ -1,5 +1,6 @@
 use super::local_refusal::is_local_refusal;
 use super::provider_auth::{without_userinfo_and_query, ProviderAuthError};
+use super::provider_key_missing::provider_key_missing;
 use super::traits::{
     ChatMessage, ChatRequest, ChatResponse, StreamChunk, StreamOptions, StreamResult,
 };
@@ -29,6 +30,11 @@ fn is_non_retryable(err: &anyhow::Error) -> bool {
     // ends in the same sentence. The refusal is a type, so it is recognised
     // here and not by its wording.
     if is_local_refusal(err) {
+        return true;
+    }
+
+    // A provider with no key configured has nothing a retry can supply either.
+    if provider_key_missing(err).is_some() {
         return true;
     }
 
@@ -235,14 +241,15 @@ fn push_failure(
     ));
 }
 
-/// Keep the FIRST local refusal the chain produced.
+/// Keep the FIRST configure-time failure the chain produced: a local
+/// refusal, or a provider that has no key configured.
 ///
-/// A refusal is decided before anything is sent: a credential is not set, or
-/// the request names a route the configuration cannot serve. No retry, no
-/// fallback and no model change can change it, so the turn must fail with the
-/// sentence the provider wrote — not with this wrapper's aggregate, which
-/// buries that sentence under every other attempt. The typed cause stays in
-/// the chain, so a caller can still recognise the refusal by type.
+/// Both are decided before anything is sent: a credential is not set, or the
+/// request names a route the configuration cannot serve. No retry, no
+/// fallback and no model change can change either, so the turn must fail
+/// with the error the provider wrote — not with this wrapper's aggregate,
+/// which buries it under every other attempt. The typed cause stays in the
+/// chain, so a caller can still recognise which of the two it was by type.
 ///
 /// An ordinary failure leaves the slot empty, and the aggregate stays the
 /// top-level error it always was.
@@ -250,10 +257,16 @@ fn keep_first_refusal(slot: &mut Option<(anyhow::Error, String)>, error: anyhow:
     if slot.is_some() {
         return;
     }
-    let Some(detail) = super::local_refusal::local_refusal_text(&error) else {
-        return;
+    let detail = match super::local_refusal::local_refusal_text(&error) {
+        Some(text) => text.to_string(),
+        None => match provider_key_missing(&error) {
+            // The coded `Display`, not the bare sentence: the top-level text
+            // is what a streaming surface forwards verbatim, and the code
+            // travels in the text there.
+            Some(missing) => missing.to_string(),
+            None => return,
+        },
     };
-    let detail = detail.to_string();
     *slot = Some((error, detail));
 }
 
@@ -1697,6 +1710,72 @@ mod tests {
             1,
             "a missing Gemini credential must not be retried"
         );
+    }
+
+    /// A provider that fails only at request time — the factory built it
+    /// without a key, so the failure arrives here, one call in — must keep
+    /// its missing-key TYPE through this wrapper. `exhausted` must return
+    /// the recorded missing-key type, not its aggregate, or the gateway that
+    /// answers by type reads the aggregate's text and answers 500.
+    #[tokio::test]
+    async fn a_request_time_missing_key_keeps_its_type_through_the_chain() {
+        let messages = vec![ChatMessage::user("hello")];
+        let chain = || {
+            ReliableProvider::new(
+                vec![(
+                    "openrouter".into(),
+                    Box::new(crate::providers::openrouter::OpenRouterProvider::new(None))
+                        as Box<dyn Provider>,
+                )],
+                0,
+                1,
+            )
+        };
+
+        for (name, error) in [
+            (
+                "chat_with_system",
+                chain()
+                    .chat_with_system(None, "hello", "gpt-5", 0.0)
+                    .await
+                    .expect_err("an unkeyed provider must fail the turn"),
+            ),
+            (
+                "chat_with_history",
+                chain()
+                    .chat_with_history(&messages, "gpt-5", 0.0)
+                    .await
+                    .expect_err("an unkeyed provider must fail the turn"),
+            ),
+            (
+                "chat",
+                chain()
+                    .chat(
+                        ChatRequest {
+                            messages: &messages,
+                            tools: None,
+                        },
+                        "gpt-5",
+                        0.0,
+                    )
+                    .await
+                    .expect_err("an unkeyed provider must fail the turn"),
+            ),
+        ] {
+            assert!(
+                !error.to_string().contains("All providers/models failed"),
+                "{name}: the aggregate must not bury the missing key: {error}"
+            );
+            let missing = provider_key_missing(&error).unwrap_or_else(|| {
+                panic!("{name}: the missing-key type must stay in the chain: {error:?}")
+            });
+            let sentence = missing.sentence();
+            assert!(sentence.contains("openrouter"), "{name}: {sentence}");
+            assert!(
+                sentence.contains("OPENROUTER_API_KEY"),
+                "{name}: {sentence}"
+            );
+        }
     }
 
     #[tokio::test]
