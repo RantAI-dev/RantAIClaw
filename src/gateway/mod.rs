@@ -2621,6 +2621,15 @@ async fn handle_webhook(
                 let (status, body) = api_v1::provider_auth_failed_value(reason);
                 return (status, Json(body));
             }
+            // A provider without a key is a 400, not a 500: the operator filed
+            // the configuration. The answer names the provider and the setting
+            // to fill in, never a key value.
+            if let Some(sentence) = providers::provider_key_missing_sentence(&e) {
+                let reason = providers::scrub_secret_patterns(&sentence);
+                tracing::warn!(detail = %reason, "Webhook: the provider has no key configured");
+                let (status, body) = api_v1::provider_key_missing_value(reason);
+                return (status, Json(body));
+            }
             let err = serde_json::json!({"error": "LLM request failed"});
             (StatusCode::INTERNAL_SERVER_ERROR, Json(err))
         }
@@ -3364,6 +3373,14 @@ async fn handle_trigger_webhook(
                 let (status, body) = api_v1::provider_auth_failed_value(reason);
                 return (status, Json(body));
             }
+            // And the same missing-key answer: a 400 naming the provider and
+            // the setting to fill in, never a key value.
+            if let Some(sentence) = providers::provider_key_missing_sentence(&e) {
+                let reason = providers::scrub_secret_patterns(&sentence);
+                tracing::warn!(detail = %reason, "Trigger webhook: the provider has no key configured");
+                let (status, body) = api_v1::provider_key_missing_value(reason);
+                return (status, Json(body));
+            }
             let err = serde_json::json!({"error": "Trigger execution failed"});
             (StatusCode::INTERNAL_SERVER_ERROR, Json(err))
         }
@@ -3617,6 +3634,7 @@ mod tests {
 
     /// The WARN-level output of `run`, as text.
     fn reload_log(run: impl FnOnce()) -> String {
+        let _capture = crate::test_capture::CAPTURE_LOCK.blocking_lock();
         #[derive(Clone, Default)]
         struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 

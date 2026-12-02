@@ -551,6 +551,7 @@ mod tests {
     /// the same writer: one plain URL and one line with no URL.
     #[test]
     fn redacting_writer_strips_userinfo_and_query_from_event_lines() {
+        let _capture = crate::test_capture::CAPTURE_LOCK.blocking_lock();
         let buffer = Buffer::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(RedactingMakeWriter::new(buffer.clone()))
@@ -762,6 +763,7 @@ mod tests {
     /// and neither the userinfo nor the query reaches the writer.
     #[test]
     fn subscriber_over_scrubs_the_writer_it_is_given() {
+        let _capture = crate::test_capture::CAPTURE_LOCK.blocking_lock();
         let buffer = Buffer::default();
         let sink = buffer.clone();
         let subscriber = subscriber_over(
@@ -792,6 +794,7 @@ mod tests {
     /// writer of that kind too.
     #[test]
     fn redacting_make_writer_scrubs_the_stderr_style_writer() {
+        let _capture = crate::test_capture::CAPTURE_LOCK.blocking_lock();
         let buffer = Buffer::default();
         let sink = buffer.clone();
         let subscriber = tracing_subscriber::fmt::Subscriber::builder()
@@ -829,6 +832,7 @@ mod tests {
     /// every forwarded record.
     #[test]
     fn log_records_forward_to_tracing_subscriber() {
+        let _capture = crate::test_capture::CAPTURE_LOCK.blocking_lock();
         install_log_bridge();
 
         let buffer = Buffer::default();
@@ -870,6 +874,7 @@ mod tests {
     /// `RUST_LOG` in the test env cannot change what we are asserting.
     #[test]
     fn default_filter_rejects_noisy_records_below_their_pinned_level() {
+        let _capture = crate::test_capture::CAPTURE_LOCK.blocking_lock();
         install_log_bridge();
 
         let buffer = Buffer::default();
@@ -994,6 +999,7 @@ mod tests {
 
         let _env = crate::test_env::ENV_LOCK.blocking_lock();
         let _log = crate::test_env::EnvGuard::set("RUST_LOG", "info,wa_rs=debug,Client=debug");
+        let _capture = crate::test_capture::CAPTURE_LOCK.blocking_lock();
 
         let buffer = Buffer::default();
         let subscriber = tracing_subscriber::fmt()
@@ -1040,6 +1046,7 @@ mod tests {
     /// URL, come out unchanged.
     #[test]
     fn build_subscriber_with_log_file_writes_no_userinfo_or_query() {
+        let _capture = crate::test_capture::CAPTURE_LOCK.blocking_lock();
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("rantaiclaw-test.log");
         let file = std::fs::File::create(&path).expect("create log file");

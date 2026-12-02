@@ -77,7 +77,11 @@ fn env_required(name: &str) -> anyhow::Result<String> {
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Environment variable {name} is required for Bedrock"))
+        .ok_or_else(|| {
+            anyhow::Error::new(
+                crate::providers::provider_key_missing::ProviderKeyMissing::new("bedrock", name),
+            )
+        })
 }
 
 fn env_optional(name: &str) -> Option<String> {
