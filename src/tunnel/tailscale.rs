@@ -547,6 +547,7 @@ mod tests {
             .with_max_level(tracing::Level::TRACE)
             .with_ansi(false)
             .finish();
+        let _capture = crate::test_capture::CAPTURE_LOCK.lock().await;
         let guard = tracing::subscriber::set_default(subscriber);
 
         let url = tunnel
