@@ -249,6 +249,10 @@ fn err_400(msg: impl Into<String>) -> (StatusCode, Json<ErrorBody>) {
 enum TurnFailure {
     /// The caller's to fix: a 400 carrying the actionable text.
     Client(String),
+    /// The provider has no key configured: a 400 with its own code, naming
+    /// the provider and the setting to fill in. Neither the caller's
+    /// request nor a server fault.
+    ProviderKeyMissing(String),
     /// The provider rejected the credential it was sent: a 502. The operator
     /// fixes it outside the gateway, so it is neither the caller's request nor
     /// a server fault.
@@ -261,7 +265,10 @@ impl TurnFailure {
     /// The text both chat routes report for this failure.
     fn text(&self) -> &str {
         match self {
-            Self::Client(text) | Self::ProviderAuth(text) | Self::Server(text) => text,
+            Self::Client(text)
+            | Self::ProviderKeyMissing(text)
+            | Self::ProviderAuth(text)
+            | Self::Server(text) => text,
         }
     }
 }
@@ -308,6 +315,14 @@ fn classify_turn_failure(error: &anyhow::Error) -> TurnFailure {
     if let Some(refusal) = crate::providers::local_refusal_text(error) {
         return TurnFailure::Client(crate::providers::scrub_secret_patterns(refusal));
     }
+    // The provider has no key configured. The code travels in the text: a
+    // streaming turn has no status line to change, so its error event reads
+    // the same words the sync route puts in `detail`.
+    if let Some(missing) = crate::providers::provider_key_missing::provider_key_missing(error) {
+        return TurnFailure::ProviderKeyMissing(crate::providers::scrub_secret_patterns(
+            &missing.to_string(),
+        ));
+    }
     // The provider answered 401 or 403 to the credential it was sent. The
     // sentence names the provider and the status and nothing the provider
     // wrote, because the upstream body can echo the credential back.
@@ -353,6 +368,38 @@ pub(crate) fn provider_auth_failed_value(
     (status, value)
 }
 
+/// `400` for a provider that has no key configured.
+///
+/// The operator filed the configuration, so the answer names the provider
+/// and the setting to fill in; there is no key and no upstream body to leak.
+/// The code is its own, so the console reads the detail as an action, not
+/// an outage or a rejected key.
+fn err_provider_key_missing(msg: impl Into<String>) -> (StatusCode, Json<ErrorBody>) {
+    let msg: String = msg.into();
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ErrorBody {
+            error: crate::providers::PROVIDER_KEY_MISSING.into(),
+            matches: None,
+            detail: Some(crate::logging::redact_urls(&msg)),
+        }),
+    )
+}
+
+/// The missing-key failure as the plain JSON value the gateway's other
+/// routes answer with.
+///
+/// The same conversion as [`provider_auth_failed_value`], once, so a client
+/// reads one error shape on every route.
+pub(crate) fn provider_key_missing_value(
+    msg: impl Into<String>,
+) -> (StatusCode, serde_json::Value) {
+    let (status, Json(body)) = err_provider_key_missing(msg);
+    let value = serde_json::to_value(&body)
+        .unwrap_or_else(|_| serde_json::json!({"error": crate::providers::PROVIDER_KEY_MISSING}));
+    (status, value)
+}
+
 /// Map an agent build/run failure to a response. A failure the caller has to
 /// fix — a missing model, a provider name that does not exist, a refusal the
 /// provider decided locally — is a 400 with the actionable text. A provider
@@ -361,6 +408,10 @@ pub(crate) fn provider_auth_failed_value(
 fn map_agent_error(e: anyhow::Error) -> (StatusCode, Json<ErrorBody>) {
     match classify_turn_failure(&e) {
         TurnFailure::Client(text) => err_400(text),
+        TurnFailure::ProviderKeyMissing(text) => {
+            tracing::warn!(detail = %text, "chat turn failed: provider has no key configured");
+            err_provider_key_missing(text)
+        }
         TurnFailure::ProviderAuth(text) => {
             tracing::warn!(detail = %text, "chat turn failed: provider rejected the credential");
             err_provider_auth_failed(text)
@@ -10663,6 +10714,7 @@ mod tests {
             ("err_409", err_409(raw)),
             ("err_500", err_500(anyhow::anyhow!("{raw}"))),
             ("err_provider_auth_failed", err_provider_auth_failed(raw)),
+            ("err_provider_key_missing", err_provider_key_missing(raw)),
         ];
         for (name, (_status, Json(body))) in bodies {
             let wire = serde_json::to_string(&body).expect("serialize error body");
@@ -10746,5 +10798,292 @@ mod tests {
             !text.contains("user:sec"),
             "a cut inside userinfo reached the client: {text}"
         );
+    }
+
+    /// A turn cannot tell the operator to fix the configuration when it
+    /// answers a 500 `internal_error` for a provider that has no key: the
+    /// key is the caller's to configure, not a server fault. The sync chat
+    /// route answers 400 with its own code, and the detail names the
+    /// provider and the setting to fill in, never a key value.
+    #[tokio::test]
+    async fn chat_with_an_unkeyed_provider_answers_provider_key_missing() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let _proxy = loopback_no_proxy();
+        let tmp = tempfile::tempdir().expect("temp home");
+        let _restore = HomeGuard::set(tmp.path());
+        // No stored key, no environment key: the provider has nothing to send.
+        let state = scripted_state();
+
+        let refused = agent_chat_dispatch(
+            State(state),
+            HeaderMap::new(),
+            Query(ChatQuery::default()),
+            Json(ChatRequestBody {
+                message: "hello".to_string(),
+                model: None,
+                provider: Some("openai".to_string()),
+                temperature: None,
+                session_id: None,
+                context: None,
+                render_mode: None,
+            }),
+        )
+        .await;
+
+        let Err((code, Json(body))) = refused else {
+            panic!("an unkeyed provider must fail the turn");
+        };
+        assert_eq!(code, StatusCode::BAD_REQUEST, "body: {body:?}");
+        assert_eq!(body.error, "provider_key_missing", "body: {body:?}");
+        let detail = body.detail.expect("the answer names what to configure");
+        assert!(detail.contains("openai"), "provider id missing: {detail}");
+        assert!(
+            detail.contains("OPENAI_API_KEY"),
+            "the setting to fill in is missing: {detail}"
+        );
+        assert_no_credential_material(&detail);
+    }
+
+    /// The streaming route has no status line to change once the stream is
+    /// open, so its `error` event carries the same code, provider and
+    /// setting a missing key needs.
+    #[tokio::test]
+    async fn chat_stream_with_an_unkeyed_provider_names_the_missing_key() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let _proxy = loopback_no_proxy();
+        let tmp = tempfile::tempdir().expect("temp home");
+        let _restore = HomeGuard::set(tmp.path());
+        let state = scripted_state();
+
+        use http_body_util::BodyExt as _;
+        let mut headers = HeaderMap::new();
+        headers.insert("accept", "text/event-stream".parse().unwrap());
+        let response = agent_chat_dispatch(
+            State(state),
+            headers,
+            Query(ChatQuery::default()),
+            Json(ChatRequestBody {
+                message: "hello".to_string(),
+                model: None,
+                provider: Some("openai".to_string()),
+                temperature: None,
+                session_id: None,
+                context: None,
+                render_mode: None,
+            }),
+        )
+        .await
+        .expect("sse response");
+        let mut body = response.into_body();
+        let mut buffer = String::new();
+        let mut events: Vec<serde_json::Value> = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(20), body.frame())
+                .await
+                .expect("turn produced a frame before the deadline");
+            let Some(frame) = frame else { break };
+            let frame = frame.expect("body frame");
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            buffer.push_str(&String::from_utf8_lossy(&data));
+            while let Some(end) = buffer.find("\n\n") {
+                let block: String = buffer.drain(..end + 2).collect();
+                for line in block.lines() {
+                    let Some(json) = line.strip_prefix("data: ") else {
+                        continue;
+                    };
+                    let Ok(ev) = serde_json::from_str::<serde_json::Value>(json) else {
+                        continue;
+                    };
+                    events.push(ev);
+                }
+            }
+        }
+
+        let failure = events
+            .iter()
+            .find(|event| event["type"] == "error")
+            .unwrap_or_else(|| panic!("an unkeyed provider must emit an error event: {events:?}"));
+        let message = failure["message"].as_str().expect("error message");
+        assert!(
+            message.contains("provider_key_missing"),
+            "the stream must name the code: {message}"
+        );
+        assert!(message.contains("openai"), "provider id missing: {message}");
+        assert!(
+            message.contains("OPENAI_API_KEY"),
+            "the setting to fill in is missing: {message}"
+        );
+        assert_no_credential_material(message);
+    }
+
+    /// A missing key classified directly: this is the arm the sync and SSE
+    /// routes share, so the variant carries the code, the provider and the
+    /// setting rather than an untyped sentence.
+    #[test]
+    fn turn_failure_carries_a_missing_key_with_its_code() {
+        let error = crate::providers::create_provider("openai", None)
+            .err()
+            .expect("an unkeyed provider is refused at the factory");
+
+        let failure = classify_turn_failure(&error);
+        let text = failure.text();
+
+        assert!(
+            matches!(failure, TurnFailure::ProviderKeyMissing(_)),
+            "a missing key is its own failure: {text}"
+        );
+        assert!(
+            text.contains("provider_key_missing"),
+            "the text names the code: {text}"
+        );
+        assert!(text.contains("openai"), "provider id missing: {text}");
+        assert!(
+            text.contains("OPENAI_API_KEY"),
+            "the setting to fill in is missing: {text}"
+        );
+    }
+
+    /// A factory that builds anyway and fails at request time — OpenRouter
+    /// stores `None` and answers on the call — must surface the same 400 the
+    /// factory-build refusal does. The error crosses the retry wrapper before
+    /// the gateway reads its type, so the wrapper must not flatten it.
+    #[tokio::test]
+    async fn chat_with_an_unkeyed_request_time_provider_answers_provider_key_missing() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let _proxy = loopback_no_proxy();
+        let tmp = tempfile::tempdir().expect("temp home");
+        let _restore = HomeGuard::set(tmp.path());
+
+        // provider id as the client sends it, the detail must name it, and the
+        // setting that supplies the key.
+        for (provider, shown_provider, setting) in [
+            (
+                "openrouter",
+                "openrouter",
+                "OPENROUTER_API_KEY or store a key in config",
+            ),
+            ("groq", "Groq", "store a key in config"),
+        ] {
+            let refused = agent_chat_dispatch(
+                State(scripted_state()),
+                HeaderMap::new(),
+                Query(ChatQuery::default()),
+                Json(ChatRequestBody {
+                    message: "hello".to_string(),
+                    model: None,
+                    provider: Some(provider.to_string()),
+                    temperature: None,
+                    session_id: None,
+                    context: None,
+                    render_mode: None,
+                }),
+            )
+            .await;
+
+            let Err((code, Json(body))) = refused else {
+                panic!("{provider}: an unkeyed provider must fail the turn");
+            };
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{provider}: {body:?}");
+            assert_eq!(body.error, "provider_key_missing", "{provider}: {body:?}");
+            let detail = body.detail.expect("the answer names what to configure");
+            assert!(
+                detail.contains(shown_provider),
+                "{provider}: provider missing from detail: {detail}"
+            );
+            assert!(
+                detail.contains(setting),
+                "{provider}: the way to fix it is missing from detail: {detail}"
+            );
+            assert_no_credential_material(&detail);
+        }
+    }
+
+    /// The streaming route reads the same turn failure, so a request-time
+    /// missing key appears in its `error` event with the code and the fix,
+    /// not as an outage.
+    #[tokio::test]
+    async fn chat_stream_with_an_unkeyed_request_time_provider_names_the_missing_key() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let _proxy = loopback_no_proxy();
+        let tmp = tempfile::tempdir().expect("temp home");
+        let _restore = HomeGuard::set(tmp.path());
+
+        use http_body_util::BodyExt as _;
+        for (provider, shown_provider, setting) in [
+            ("openrouter", "openrouter", "OPENROUTER_API_KEY"),
+            ("groq", "Groq", "store a key in config"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("accept", "text/event-stream".parse().unwrap());
+            let response = agent_chat_dispatch(
+                State(scripted_state()),
+                headers,
+                Query(ChatQuery::default()),
+                Json(ChatRequestBody {
+                    message: "hello".to_string(),
+                    model: None,
+                    provider: Some(provider.to_string()),
+                    temperature: None,
+                    session_id: None,
+                    context: None,
+                    render_mode: None,
+                }),
+            )
+            .await
+            .expect("sse response");
+            let mut body = response.into_body();
+            let mut buffer = String::new();
+            let mut events: Vec<serde_json::Value> = Vec::new();
+            loop {
+                let frame = tokio::time::timeout(Duration::from_secs(20), body.frame())
+                    .await
+                    .expect("turn produced a frame before the deadline");
+                let Some(frame) = frame else { break };
+                let frame = frame.expect("body frame");
+                let Ok(data) = frame.into_data() else {
+                    continue;
+                };
+                buffer.push_str(&String::from_utf8_lossy(&data));
+                while let Some(end) = buffer.find("\n\n") {
+                    let block: String = buffer.drain(..end + 2).collect();
+                    for line in block.lines() {
+                        let Some(json) = line.strip_prefix("data: ") else {
+                            continue;
+                        };
+                        let Ok(ev) = serde_json::from_str::<serde_json::Value>(json) else {
+                            continue;
+                        };
+                        events.push(ev);
+                    }
+                }
+            }
+
+            let failure = events
+                .iter()
+                .find(|event| event["type"] == "error")
+                .unwrap_or_else(|| {
+                    panic!("{provider}: an unkeyed provider must emit an error event: {events:?}")
+                });
+            let message = failure["message"].as_str().expect("error message");
+            assert!(
+                message.contains("provider_key_missing"),
+                "{provider}: the stream must name the code: {message}"
+            );
+            assert!(
+                message.contains(shown_provider),
+                "{provider}: provider missing from message: {message}"
+            );
+            assert!(
+                message.contains(setting),
+                "{provider}: the way to fix it is missing from message: {message}"
+            );
+            assert_no_credential_material(message);
+        }
     }
 }

@@ -72,12 +72,13 @@ Non-2xx responses share one shape:
 ```
 
 `error` is one of `unauthorized` (401), `bad_request` (400), `nothing_to_apply` (400),
-`not_found` (404), `conflict` (409), `internal_error` (500), `provider_auth_failed` (502),
-`upstream_unreachable` (502).
+`not_found` (404), `conflict` (409), `provider_key_missing` (400), `internal_error` (500),
+`provider_auth_failed` (502), `upstream_unreachable` (502).
 `detail` is present when the handler has more to say (it is always present for
 `internal_error`, which carries the sanitized error text).
 
 - `nothing_to_apply` is a config write whose body names no field to change. It saves nothing.
+- `provider_key_missing` is a provider that has no key configured, so there is no credential to send. It is the operator's configuration to fill in, not a rejected key and not a server fault. The chat routes name the provider id and the environment variable to set in `detail`; the streaming chat route carries the same words in its `error` event as `provider_key_missing: provider <id>: API key not set — set <ENV> or store a key in config`. Never a key value. The routes that answer it are the chat routes, `POST /api/v1/cron/{id}/run` for an agent job, and the `POST /webhook` and `POST /triggers/{path}` doors (which sit outside `/api/v1` but share this error shape).
 - `provider_auth_failed` is a provider that answered `401` or `403` to the credential it was sent. The chat and cron routes name the provider id and the upstream status in the `detail`; the KB routes name the service only, with a fixed sentence. Never the key and never the upstream body. The operator fixes the key outside the gateway. The routes that answer it are the chat routes, the `POST /webhook` and `POST /triggers/{path}` doors (which sit outside `/api/v1` but share this error shape), `POST /api/v1/kb/search`, the KB ingest route `POST /api/v1/kb/documents` (for a rejected embedding key, because the embedding call runs synchronously on that route, which answers 502; a rejected chat key during the detached extraction is logged and the ingest still answers `200`, because extraction runs in the background), `POST /api/v1/kb/documents/{id}/re-extract` (when every chunk fails and the chat endpoint refused the key; a partial failure still answers `200`), `POST /api/v1/memory` when the embedding provider rejects the key, and `POST /api/v1/cron/{id}/run` for an agent job. A shell job under cron run still answers `200` with `success:false`. The one deliberate exception is `GET /api/v1/memory?q=` (see the memory route below).
 - `upstream_unreachable` is a KB embedding or chat endpoint that did not answer (502). The `detail`
   names the service without its URL. See `docs/reference/kb.md` for the KB routes.
