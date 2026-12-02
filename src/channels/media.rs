@@ -2864,6 +2864,7 @@ mod tests {
     /// and a trace is only observable through a subscriber. Thread-local, so
     /// parallel tests cannot see each other's events.
     fn warnings_from(run: impl FnOnce()) -> String {
+        let _capture = crate::test_capture::CAPTURE_LOCK.blocking_lock();
         #[derive(Clone, Default)]
         struct Buffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
