@@ -123,6 +123,52 @@ mod tests {
         assert_eq!(LogObserver::new().name(), "log");
     }
 
+    /// A capture must survive another thread first touching the callsite
+    /// with no subscriber installed on that thread.
+    ///
+    /// The `tracing` callsite interest cache is process-global: with exactly
+    /// one registered dispatcher, that first touch caches `never`, which
+    /// then short-circuits the capture's emit. The capture lock's interest
+    /// anchor keeps the registry at two dispatchers, so the union is at most
+    /// `sometimes` and the capture's own `enabled()` decides. Reproduces the
+    /// CI flake where `log_backend_drops_userinfo_and_query_from_provider`
+    /// captured an empty buffer.
+    #[test]
+    fn capture_survives_unlocked_first_touch() {
+        let _capture = crate::test_capture::CAPTURE_LOCK.blocking_lock();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let poisoner_barrier = barrier.clone();
+        let poisoner = std::thread::spawn(move || {
+            poisoner_barrier.wait();
+            LogObserver::new().record_event(&ObserverEvent::AgentStart {
+                provider: "x".into(),
+                model: "y".into(),
+            });
+            poisoner_barrier.wait();
+        });
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        barrier.wait();
+        barrier.wait();
+        LogObserver::new().record_event(&ObserverEvent::AgentStart {
+            provider: "custom:https://user:secret@host/v1?key=abc".into(),
+            model: "claude-sonnet".into(),
+        });
+        drop(guard);
+        poisoner.join().expect("poisoner thread");
+        let captured =
+            String::from_utf8(buffer.0.lock().expect("buffer lock").clone()).expect("utf-8 log");
+        assert!(
+            captured.contains("host"),
+            "the capture was emptied by a first-touch poison: {captured:?}"
+        );
+    }
+
     #[test]
     fn log_observer_all_events_no_panic() {
         let obs = LogObserver::new();
