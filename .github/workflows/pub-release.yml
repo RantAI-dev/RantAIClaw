@@ -437,7 +437,7 @@ jobs:
 
                   missing=0
                   for file in "${expected[@]}"; do
-                    if ! find artifacts -type f -name "$file" -print -quit | grep -q .; then
+                    if [ -z "$(find artifacts -type f -name "$file" -print -quit)" ]; then
                       echo "::error::Missing release archive: $file"
                       missing=1
                     fi
