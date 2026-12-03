@@ -246,13 +246,18 @@ fn minimax_base_url(name: &str) -> Option<&'static str> {
 
 /// The MiniMax provider for `name` at `base_url`. `key` is the credential
 /// resolved from the config or the environment.
-fn build_minimax_provider(base_url: &str, key: Option<&str>) -> OpenAiCompatibleProvider {
+fn build_minimax_provider(
+    name: &str,
+    base_url: &str,
+    key: Option<&str>,
+) -> OpenAiCompatibleProvider {
     OpenAiCompatibleProvider::new_merge_system_into_user(
         "MiniMax",
         base_url,
         key,
         AuthStyle::Bearer,
     )
+    .with_provider_id(name)
 }
 
 fn glm_base_url(name: &str) -> Option<&'static str> {
@@ -613,9 +618,40 @@ fn resolve_provider_credential(name: &str, credential_override: Option<&str>) ->
         }
     }
 
-    // A `<base>-custom:<url>` endpoint takes its base's env candidates.
+    // Bedrock uses AWS AKSK from env vars (AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY),
+    // not a single API key. Credential resolution happens inside BedrockProvider.
+    if matches!(credential_base_name(name), "bedrock" | "aws-bedrock") {
+        return None;
+    }
+
+    for env_var in provider_env_candidates(name) {
+        if let Ok(value) = std::env::var(env_var) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+
+    for env_var in ["RANTAICLAW_API_KEY", "API_KEY"] {
+        if let Ok(value) = std::env::var(env_var) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+
+    None
+}
+
+/// The provider's own environment variables, in the order
+/// `resolve_provider_credential` tries them. A `<base>-custom:<url>`
+/// endpoint takes its base's candidates. `bedrock` is handled by the
+/// caller: it has no single-API-key variable.
+fn provider_env_candidates(name: &str) -> Vec<&'static str> {
     let env_name = credential_base_name(name);
-    let provider_env_candidates: Vec<&str> = match env_name {
+    match env_name {
         "anthropic" => vec!["ANTHROPIC_API_KEY"],
         "openrouter" => vec!["OPENROUTER_API_KEY"],
         "openai" => vec!["OPENAI_API_KEY"],
@@ -635,9 +671,6 @@ fn resolve_provider_credential(name: &str, credential_override: Option<&str>) ->
         }
         name if is_glm_alias(name) => vec!["GLM_API_KEY"],
         name if is_minimax_alias(name) => vec![MINIMAX_API_KEY_ENV],
-        // Bedrock uses AWS AKSK from env vars (AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY),
-        // not a single API key. Credential resolution happens inside BedrockProvider.
-        "bedrock" | "aws-bedrock" => return None,
         name if is_qianfan_alias(name) => vec!["QIANFAN_API_KEY"],
         name if is_doubao_alias(name) => vec!["ARK_API_KEY", "DOUBAO_API_KEY"],
         name if is_qwen_alias(name) => vec!["DASHSCOPE_API_KEY"],
@@ -652,27 +685,15 @@ fn resolve_provider_credential(name: &str, credential_override: Option<&str>) ->
         "llamacpp" | "llama.cpp" => vec!["LLAMACPP_API_KEY"],
         "gemini" | "google" | "google-gemini" => vec!["GEMINI_API_KEY", "GOOGLE_API_KEY"],
         _ => vec![],
-    };
-
-    for env_var in provider_env_candidates {
-        if let Ok(value) = std::env::var(env_var) {
-            let value = value.trim();
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
     }
+}
 
-    for env_var in ["RANTAICLAW_API_KEY", "API_KEY"] {
-        if let Ok(value) = std::env::var(env_var) {
-            let value = value.trim();
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-    }
-
-    None
+/// The first environment variable that supplies `name`'s key, from the same
+/// candidate table `resolve_provider_credential` reads, so the two cannot
+/// drift. `None` when the table has no variable for the id (e.g. a
+/// `custom:<url>` endpoint): the missing-key sentence then names no setting.
+pub(crate) fn provider_key_setting(name: &str) -> Option<&'static str> {
+    provider_env_candidates(name).into_iter().next()
 }
 
 /// Parse the base URL of a `custom:` / `anthropic-custom:` provider.
@@ -940,22 +961,26 @@ fn create_provider_with_url_and_options(
         // ── OpenAI-compatible providers ──────────────────────
         "venice" => Ok(Box::new(OpenAiCompatibleProvider::new(
             "Venice", VENICE_BASE_URL, key, AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         "vercel" | "vercel-ai" => Ok(Box::new(OpenAiCompatibleProvider::new(
             "Vercel AI Gateway", VERCEL_GATEWAY_BASE_URL, key, AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         "cloudflare" | "cloudflare-ai" => Ok(Box::new(OpenAiCompatibleProvider::new(
             "Cloudflare AI Gateway",
             "https://gateway.ai.cloudflare.com/v1",
             key,
             AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         name if moonshot_base_url(name).is_some() => Ok(Box::new(OpenAiCompatibleProvider::new(
             "Moonshot",
             moonshot_base_url(name).expect("checked in guard"),
             key,
             AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         "kimi-code" | "kimi_coding" | "kimi_for_coding" => Ok(Box::new(
             OpenAiCompatibleProvider::new_with_user_agent(
                 "Kimi Code",
@@ -963,74 +988,91 @@ fn create_provider_with_url_and_options(
                 key,
                 AuthStyle::Bearer,
                 "KimiCLI/0.77",
-            ),
+            )
+            .with_provider_id(name),
         )),
         "synthetic" => Ok(Box::new(OpenAiCompatibleProvider::new(
             "Synthetic", "https://api.synthetic.new/openai/v1", key, AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         "opencode" | "opencode-zen" => Ok(Box::new(OpenAiCompatibleProvider::new(
             "OpenCode Zen", "https://opencode.ai/zen/v1", key, AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         name if zai_base_url(name).is_some() => Ok(Box::new(OpenAiCompatibleProvider::new(
             "Z.AI",
             zai_base_url(name).expect("checked in guard"),
             key,
             AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         name if glm_base_url(name).is_some() => {
             Ok(Box::new(OpenAiCompatibleProvider::new_no_responses_fallback(
                 "GLM",
                 glm_base_url(name).expect("checked in guard"),
                 key,
                 AuthStyle::Bearer,
-            )))
+            )
+            .with_provider_id(name)))
         }
         name if minimax_base_url(name).is_some() => Ok(Box::new(build_minimax_provider(
+            name,
             minimax_base_url(name).expect("checked in guard"),
             key,
         ))),
         "bedrock" | "aws-bedrock" => Ok(Box::new(bedrock::BedrockProvider::new())),
         name if is_qianfan_alias(name) => Ok(Box::new(OpenAiCompatibleProvider::new(
             "Qianfan", "https://aip.baidubce.com", key, AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         name if is_doubao_alias(name) => Ok(Box::new(OpenAiCompatibleProvider::new(
             "Doubao",
             "https://ark.cn-beijing.volces.com/api/v3",
             key,
             AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         name if qwen_base_url(name).is_some() => Ok(Box::new(OpenAiCompatibleProvider::new(
             "Qwen",
             qwen_base_url(name).expect("checked in guard"),
             key,
             AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
 
         // ── Extended ecosystem (community favorites) ─────────
         "groq" => Ok(Box::new(OpenAiCompatibleProvider::new(
             "Groq", GROQ_BASE_URL, key, AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         "mistral" => Ok(Box::new(OpenAiCompatibleProvider::new(
             "Mistral", "https://api.mistral.ai/v1", key, AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         "xai" | "grok" => Ok(Box::new(OpenAiCompatibleProvider::new(
             "xAI", XAI_BASE_URL, key, AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         "deepseek" => Ok(Box::new(OpenAiCompatibleProvider::new(
             "DeepSeek", "https://api.deepseek.com", key, AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         "together" | "together-ai" => Ok(Box::new(OpenAiCompatibleProvider::new(
             "Together AI", "https://api.together.xyz", key, AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         "fireworks" | "fireworks-ai" => Ok(Box::new(OpenAiCompatibleProvider::new(
             "Fireworks AI", "https://api.fireworks.ai/inference/v1", key, AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         "perplexity" => Ok(Box::new(OpenAiCompatibleProvider::new(
             "Perplexity", "https://api.perplexity.ai", key, AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         "cohere" => Ok(Box::new(OpenAiCompatibleProvider::new(
             "Cohere", "https://api.cohere.com/compatibility", key, AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
         "lmstudio" | "lm-studio" => {
             let base_url = api_url
                 .map(str::trim)
@@ -1045,7 +1087,8 @@ fn create_provider_with_url_and_options(
                 base_url,
                 Some(lm_studio_key),
                 AuthStyle::Bearer,
-            )))
+            )
+            .with_provider_id(name)))
         }
         "llamacpp" | "llama.cpp" => {
             let base_url = api_url
@@ -1061,7 +1104,8 @@ fn create_provider_with_url_and_options(
                 base_url,
                 Some(llama_cpp_key),
                 AuthStyle::Bearer,
-            )))
+            )
+            .with_provider_id(name)))
         }
         "nvidia" | "nvidia-nim" | "build.nvidia.com" => Ok(Box::new(
             OpenAiCompatibleProvider::new(
@@ -1069,13 +1113,15 @@ fn create_provider_with_url_and_options(
                 "https://integrate.api.nvidia.com/v1",
                 key,
                 AuthStyle::Bearer,
-            ),
+            )
+            .with_provider_id(name),
         )),
 
         // ── AI inference routers ─────────────────────────────
         "astrai" => Ok(Box::new(OpenAiCompatibleProvider::new(
             "Astrai", "https://as-trai.com/v1", key, AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
 
         // ── Cloud AI endpoints ───────────────────────────────
         "ovhcloud" | "ovh" => Ok(Box::new(OpenAiCompatibleProvider::new(
@@ -1083,7 +1129,8 @@ fn create_provider_with_url_and_options(
             "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
             key,
             AuthStyle::Bearer,
-        ))),
+        )
+        .with_provider_id(name))),
 
         // ── Bring Your Own Provider (custom URL) ───────────
         // Format: "custom:https://your-api.com" or "custom:http://localhost:1234"
@@ -1098,7 +1145,8 @@ fn create_provider_with_url_and_options(
                 &base_url,
                 key,
                 AuthStyle::Bearer,
-            )))
+            )
+            .with_provider_id(name)))
         }
 
         // ── Anthropic-compatible custom endpoints ───────────
@@ -2149,6 +2197,155 @@ pub(crate) mod tests {
         assert!(
             provider_key_missing::provider_key_missing(&error).is_some(),
             "the refusal must be the typed missing-key error: {error:?}"
+        );
+    }
+
+    /// Every OpenAI-compatible id the factory builds names its configured id
+    /// and the first env variable that supplies its key in the first-request
+    /// refusal. A keyless `groq` answers exactly
+    /// `provider groq: API key not set; set GROQ_API_KEY or store a key in config`.
+    ///
+    /// Skipped ids and why: `openrouter`, `bedrock`, `ollama` and the rig
+    /// providers (`anthropic`, `openai`, `gemini`) refuse with their own
+    /// sentences (covered by their own tests); `lmstudio`/`llamacpp` always
+    /// send a fallback key, so the refusal never fires.
+    #[tokio::test]
+    async fn keyless_compatible_providers_name_their_id_and_first_variable() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+
+        let cases: &[(&str, &str)] = &[
+            ("venice", "VENICE_API_KEY"),
+            ("vercel", "VERCEL_API_KEY"),
+            ("vercel-ai", "VERCEL_API_KEY"),
+            ("cloudflare", "CLOUDFLARE_API_KEY"),
+            ("cloudflare-ai", "CLOUDFLARE_API_KEY"),
+            ("moonshot", "MOONSHOT_API_KEY"),
+            ("kimi", "MOONSHOT_API_KEY"),
+            ("moonshot-cn", "MOONSHOT_API_KEY"),
+            ("kimi-cn", "MOONSHOT_API_KEY"),
+            ("moonshot-intl", "MOONSHOT_API_KEY"),
+            ("moonshot-global", "MOONSHOT_API_KEY"),
+            ("kimi-intl", "MOONSHOT_API_KEY"),
+            ("kimi-global", "MOONSHOT_API_KEY"),
+            ("kimi-code", "KIMI_CODE_API_KEY"),
+            ("kimi_coding", "KIMI_CODE_API_KEY"),
+            ("kimi_for_coding", "KIMI_CODE_API_KEY"),
+            ("synthetic", "SYNTHETIC_API_KEY"),
+            ("opencode", "OPENCODE_API_KEY"),
+            ("opencode-zen", "OPENCODE_API_KEY"),
+            ("zai", "ZAI_API_KEY"),
+            ("z.ai", "ZAI_API_KEY"),
+            ("zai-global", "ZAI_API_KEY"),
+            ("z.ai-global", "ZAI_API_KEY"),
+            ("zai-cn", "ZAI_API_KEY"),
+            ("z.ai-cn", "ZAI_API_KEY"),
+            ("glm", "GLM_API_KEY"),
+            ("zhipu", "GLM_API_KEY"),
+            ("glm-global", "GLM_API_KEY"),
+            ("zhipu-global", "GLM_API_KEY"),
+            ("glm-cn", "GLM_API_KEY"),
+            ("zhipu-cn", "GLM_API_KEY"),
+            ("bigmodel", "GLM_API_KEY"),
+            ("minimax", "MINIMAX_API_KEY"),
+            ("minimax-intl", "MINIMAX_API_KEY"),
+            ("minimax-io", "MINIMAX_API_KEY"),
+            ("minimax-global", "MINIMAX_API_KEY"),
+            ("minimax-portal", "MINIMAX_API_KEY"),
+            ("minimax-portal-global", "MINIMAX_API_KEY"),
+            ("minimax-cn", "MINIMAX_API_KEY"),
+            ("minimaxi", "MINIMAX_API_KEY"),
+            ("minimax-portal-cn", "MINIMAX_API_KEY"),
+            ("qianfan", "QIANFAN_API_KEY"),
+            ("baidu", "QIANFAN_API_KEY"),
+            ("doubao", "ARK_API_KEY"),
+            ("volcengine", "ARK_API_KEY"),
+            ("ark", "ARK_API_KEY"),
+            ("doubao-cn", "ARK_API_KEY"),
+            ("qwen", "DASHSCOPE_API_KEY"),
+            ("dashscope", "DASHSCOPE_API_KEY"),
+            ("qwen-cn", "DASHSCOPE_API_KEY"),
+            ("dashscope-cn", "DASHSCOPE_API_KEY"),
+            ("qwen-intl", "DASHSCOPE_API_KEY"),
+            ("dashscope-intl", "DASHSCOPE_API_KEY"),
+            ("qwen-international", "DASHSCOPE_API_KEY"),
+            ("dashscope-international", "DASHSCOPE_API_KEY"),
+            ("qwen-us", "DASHSCOPE_API_KEY"),
+            ("dashscope-us", "DASHSCOPE_API_KEY"),
+            ("groq", "GROQ_API_KEY"),
+            ("mistral", "MISTRAL_API_KEY"),
+            ("xai", "XAI_API_KEY"),
+            ("grok", "XAI_API_KEY"),
+            ("deepseek", "DEEPSEEK_API_KEY"),
+            ("together", "TOGETHER_API_KEY"),
+            ("together-ai", "TOGETHER_API_KEY"),
+            ("fireworks", "FIREWORKS_API_KEY"),
+            ("fireworks-ai", "FIREWORKS_API_KEY"),
+            ("perplexity", "PERPLEXITY_API_KEY"),
+            ("cohere", "COHERE_API_KEY"),
+            ("nvidia", "NVIDIA_API_KEY"),
+            ("nvidia-nim", "NVIDIA_API_KEY"),
+            ("build.nvidia.com", "NVIDIA_API_KEY"),
+            ("astrai", "ASTRAI_API_KEY"),
+            ("ovhcloud", "OVH_AI_ENDPOINTS_ACCESS_TOKEN"),
+            ("ovh", "OVH_AI_ENDPOINTS_ACCESS_TOKEN"),
+        ];
+
+        let messages = [ChatMessage::user("hello")];
+        for (id, setting) in cases {
+            let provider = create_provider(id, None)
+                .unwrap_or_else(|_| panic!("a keyless `{id}` provider must be built"));
+            let error = provider
+                .chat(
+                    ChatRequest {
+                        messages: &messages,
+                        tools: None,
+                    },
+                    "model",
+                    0.0,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                provider_key_missing::provider_key_missing(&error).map(|e| e.sentence()),
+                Some(format!(
+                    "provider {id}: API key not set; set {setting} or store a key in config"
+                )),
+                "the refusal for `{id}` must name its id and first variable: {error:?}"
+            );
+        }
+    }
+
+    /// A `custom:` endpoint has no variable of its own in the candidate
+    /// table, so its sentence names no setting — and never the generic
+    /// fallback as one. The id loses its userinfo and query.
+    #[tokio::test]
+    async fn a_keyless_custom_provider_names_no_setting_and_a_redacted_id() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+
+        let provider = create_provider("custom:https://user:pw@example.com/v1?k=v", None)
+            .expect("a keyless custom provider must be built: the request is refused instead");
+
+        let messages = [ChatMessage::user("hello")];
+        let error = provider
+            .chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                },
+                "model",
+                0.0,
+            )
+            .await
+            .expect_err("a missing API key must fail the request");
+        assert_eq!(
+            provider_key_missing::provider_key_missing(&error).map(|e| e.sentence()),
+            Some(
+                "provider custom:https://example.com/v1: API key not set; store a key in config"
+                    .to_string()
+            ),
+            "the refusal names no setting and a redacted id: {error:?}"
         );
     }
 

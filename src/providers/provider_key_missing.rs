@@ -24,25 +24,40 @@ pub(crate) struct ProviderKeyMissing {
     /// The provider id as configured; a URL id loses its userinfo and query,
     /// the same as the rejected-credential sentence.
     provider: String,
-    /// The environment variable or config key that supplies the provider's
-    /// key, e.g. `OPENAI_API_KEY`.
-    setting: String,
+    /// The environment variable that supplies the provider's key, e.g.
+    /// `OPENAI_API_KEY`. `None` when the factory's candidate table has no
+    /// variable for the id (e.g. a `custom:<url>` endpoint): the sentence
+    /// then names no setting, and never a generic fallback as one.
+    setting: Option<String>,
 }
 
 impl ProviderKeyMissing {
     pub(crate) fn new(provider: &str, setting: &str) -> Self {
         Self {
             provider: without_userinfo_and_query(provider),
-            setting: setting.to_string(),
+            setting: Some(setting.to_string()),
+        }
+    }
+
+    pub(crate) fn new_without_setting(provider: &str) -> Self {
+        Self {
+            provider: without_userinfo_and_query(provider),
+            setting: None,
         }
     }
 
     /// What happened, without the code: the sentence an operator reads.
     pub(crate) fn sentence(&self) -> String {
-        format!(
-            "provider {}: API key not set; set {} or store a key in config",
-            self.provider, self.setting
-        )
+        match &self.setting {
+            Some(setting) => format!(
+                "provider {}: API key not set; set {setting} or store a key in config",
+                self.provider
+            ),
+            None => format!(
+                "provider {}: API key not set; store a key in config",
+                self.provider
+            ),
+        }
     }
 }
 
@@ -82,13 +97,33 @@ mod tests {
     }
 
     #[test]
+    fn a_provider_without_a_variable_names_no_setting() {
+        let error = ProviderKeyMissing::new_without_setting("custom:https://example.com/v1");
+
+        assert_eq!(
+            error.sentence(),
+            "provider custom:https://example.com/v1: API key not set; store a key in config"
+        );
+    }
+
+    #[test]
+    fn the_text_keeps_the_code_prefix_without_a_setting() {
+        let error = ProviderKeyMissing::new_without_setting("custom:https://example.com/v1");
+
+        assert_eq!(
+            error.to_string(),
+            "provider_key_missing: provider custom:https://example.com/v1: API key not set; store a key in config"
+        );
+    }
+
+    #[test]
     fn the_failure_is_found_through_added_context() {
         let error = anyhow::Error::new(ProviderKeyMissing::new("openai", "OPENAI_API_KEY"))
             .context("turn failed");
 
         assert_eq!(
             provider_key_missing(&error).map(|e| e.setting.clone()),
-            Some("OPENAI_API_KEY".to_string())
+            Some(Some("OPENAI_API_KEY".to_string()))
         );
         assert!(provider_key_missing(&anyhow::anyhow!("something else")).is_none());
     }

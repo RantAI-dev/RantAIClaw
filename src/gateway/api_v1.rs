@@ -11014,7 +11014,7 @@ mod tests {
                 "openrouter",
                 "OPENROUTER_API_KEY or store a key in config",
             ),
-            ("groq", "Groq", "store a key in config"),
+            ("groq", "groq", "GROQ_API_KEY or store a key in config"),
         ] {
             let refused = agent_chat_dispatch(
                 State(scripted_state()),
@@ -11068,7 +11068,7 @@ mod tests {
         use http_body_util::BodyExt as _;
         for (provider, shown_provider, setting) in [
             ("openrouter", "openrouter", "OPENROUTER_API_KEY"),
-            ("groq", "Groq", "store a key in config"),
+            ("groq", "groq", "GROQ_API_KEY"),
         ] {
             let mut headers = HeaderMap::new();
             headers.insert("accept", "text/event-stream".parse().unwrap());
