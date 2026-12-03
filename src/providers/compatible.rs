@@ -37,6 +37,13 @@ pub struct OpenAiCompatibleProvider {
     /// to the first `user` message, then drop the system messages.
     /// Required for providers that reject `role: system` (e.g. MiniMax).
     merge_system_into_user: bool,
+    /// The provider id as configured (`groq`, `custom:<url>`), named in the
+    /// missing-key sentence. The display `name` is kept for logs and other
+    /// messages. Defaults to `name` until the factory sets it.
+    provider_id: String,
+    /// The environment variable that supplies the key, from the factory's
+    /// candidate table. `None` when the table has no variable for the id.
+    key_setting: Option<String>,
 }
 
 /// How the provider expects the API key to be sent.
@@ -172,7 +179,19 @@ impl OpenAiCompatibleProvider {
             supports_responses_fallback,
             user_agent: user_agent.map(ToString::to_string),
             merge_system_into_user,
+            provider_id: name.to_string(),
+            key_setting: None,
         }
+    }
+
+    /// Name the provider id the operator configured, and the environment
+    /// variable that supplies its key (from the factory's candidate table),
+    /// so the missing-key sentence names both. The factory calls this on
+    /// every compatible provider it builds.
+    pub(crate) fn with_provider_id(mut self, id: &str) -> Self {
+        self.provider_id = id.to_string();
+        self.key_setting = super::provider_key_setting(id).map(str::to_string);
+        self
     }
 
     /// Send a credential that is renewed when it expires, instead of the fixed
@@ -189,13 +208,19 @@ impl OpenAiCompatibleProvider {
             return renewing.current().await;
         }
         self.credential.clone().ok_or_else(|| {
-            // The display name is all this provider knows about itself: it
-            // holds no env-var knowledge, so no var name is guessed here.
-            // The name stands as both the provider and the setting read, and
-            // the sentence points at storing a key in config.
-            anyhow::Error::new(super::provider_key_missing::ProviderKeyMissing::new(
-                &self.name, &self.name,
-            ))
+            // The display name is for logs and other messages; the sentence
+            // names the configured id and, when the factory gave one, the
+            // variable that supplies the key. With no variable the sentence
+            // names no setting rather than guessing one.
+            let missing = match &self.key_setting {
+                Some(setting) => {
+                    super::provider_key_missing::ProviderKeyMissing::new(&self.provider_id, setting)
+                }
+                None => super::provider_key_missing::ProviderKeyMissing::new_without_setting(
+                    &self.provider_id,
+                ),
+            };
+            anyhow::Error::new(missing)
         })
     }
 
