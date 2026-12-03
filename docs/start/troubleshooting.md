@@ -177,6 +177,12 @@ opens the first-run wizard, whose first step is the provider; a profile that
 stores one opens provider setup, the surface that repairs it. Setup also refuses
 to save the broken combination in the first place.
 
+No provider fails to build for a missing key any more: a standalone gateway
+(and the daemon's gateway supervisor) start with an unkeyed rig default
+provider (`openai`, `anthropic`, `anthropic-custom:<url>`), the console
+stays reachable, and a chat turn answers `400 provider_key_missing` naming
+the environment variable to set. Setting the key needs no restart.
+
 On **v0.20.0-alpha and earlier** the same config kills every launch, including
 `rantaiclaw setup`. Two manual escapes:
 
