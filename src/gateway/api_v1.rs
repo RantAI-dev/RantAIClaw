@@ -262,13 +262,30 @@ enum TurnFailure {
 }
 
 impl TurnFailure {
-    /// The text both chat routes report for this failure.
+    /// The text the sync route reports for this failure: a JSON `detail`,
+    /// never carrying a code prefix.
     fn text(&self) -> &str {
         match self {
             Self::Client(text)
             | Self::ProviderKeyMissing(text)
             | Self::ProviderAuth(text)
             | Self::Server(text) => text,
+        }
+    }
+
+    /// The streaming route's `error` event text for this failure.
+    ///
+    /// A streaming turn has no status line, so for a missing key the event
+    /// carries the code in front of the sentence — rendered here from the
+    /// typed variant, never by string-matching the stored text. Every other
+    /// failure's event text is its stored text, the same words the sync
+    /// route puts in `detail`.
+    fn stream_text(&self) -> String {
+        match self {
+            Self::ProviderKeyMissing(text) => {
+                format!("{}: {text}", crate::providers::PROVIDER_KEY_MISSING)
+            }
+            other => other.text().to_string(),
         }
     }
 }
@@ -278,7 +295,9 @@ impl TurnFailure {
 /// ONE helper, so the sync route's 400 detail and the streaming route's error
 /// event say the SAME words about the same failure. Two places that each
 /// formatted their own message would drift, and a client that reads one and
-/// compares it with the other would find two different sentences.
+/// compares it with the other would find two different sentences. The two
+/// wire forms differ by exactly the missing-key code prefix, which the
+/// streaming route renders from the typed variant (see `stream_text`).
 ///
 /// The client text is the actionable part of the failure — the
 /// `ProviderConfigError`'s own message, or the refusal the provider wrote —
@@ -315,12 +334,13 @@ fn classify_turn_failure(error: &anyhow::Error) -> TurnFailure {
     if let Some(refusal) = crate::providers::local_refusal_text(error) {
         return TurnFailure::Client(crate::providers::scrub_secret_patterns(refusal));
     }
-    // The provider has no key configured. The code travels in the text: a
-    // streaming turn has no status line to change, so its error event reads
-    // the same words the sync route puts in `detail`.
+    // The provider has no key configured. The stored text is the sentence
+    // without the code: the sync route's JSON `detail` shows it verbatim,
+    // and the streaming route renders the code in front of it from this
+    // variant (see `stream_text`).
     if let Some(missing) = crate::providers::provider_key_missing::provider_key_missing(error) {
         return TurnFailure::ProviderKeyMissing(crate::providers::scrub_secret_patterns(
-            &missing.to_string(),
+            &missing.sentence(),
         ));
     }
     // The provider answered 401 or 403 to the credential it was sent. The
@@ -1375,9 +1395,10 @@ async fn agent_chat_stream(
                 }
             }
             Err(err) => {
-                // The same helper the sync route uses, so both routes say the
-                // same words about the same failure.
-                let message = classify_turn_failure(&err).text().to_string();
+                // The same helper the sync route uses (see `stream_text`), so
+                // both routes say the same words about the same failure; for
+                // a missing key the event carries the code in front of them.
+                let message = classify_turn_failure(&err).stream_text();
                 let _ = events_tx
                     .send(crate::agent::AgentEvent::Error(message))
                     .await;
@@ -10630,6 +10651,10 @@ mod tests {
             assert_eq!(code, StatusCode::BAD_GATEWAY, "HTTP {status}: {body:?}");
             assert_eq!(body.error, "provider_auth_failed", "HTTP {status}");
             let detail = body.detail.expect("the answer names what happened");
+            assert!(
+                !detail.starts_with("provider_auth_failed:"),
+                "the detail is the sentence, never the coded text: {detail}"
+            );
             assert!(detail.contains(&provider), "provider id missing: {detail}");
             assert!(
                 detail.contains(&status.to_string()),
@@ -10803,8 +10828,9 @@ mod tests {
     /// A turn cannot tell the operator to fix the configuration when it
     /// answers a 500 `internal_error` for a provider that has no key: the
     /// key is the caller's to configure, not a server fault. The sync chat
-    /// route answers 400 with its own code, and the detail names the
-    /// provider and the setting to fill in, never a key value.
+    /// route answers 400 with its own code, and the detail is the bare
+    /// sentence — the provider and the setting to fill in, never the code
+    /// prefix and never a key value.
     #[tokio::test]
     async fn chat_with_an_unkeyed_provider_answers_provider_key_missing() {
         let _env = crate::test_env::ENV_LOCK.lock().await;
@@ -10837,17 +10863,27 @@ mod tests {
         assert_eq!(code, StatusCode::BAD_REQUEST, "body: {body:?}");
         assert_eq!(body.error, "provider_key_missing", "body: {body:?}");
         let detail = body.detail.expect("the answer names what to configure");
+        assert!(
+            !detail.starts_with("provider_key_missing:"),
+            "the detail is the sentence, never the coded text: {detail}"
+        );
         assert!(detail.contains("openai"), "provider id missing: {detail}");
         assert!(
             detail.contains("OPENAI_API_KEY"),
             "the setting to fill in is missing: {detail}"
         );
+        assert_eq!(
+            detail, "provider openai: API key not set; set OPENAI_API_KEY or store a key in config",
+            "the detail is the bare sentence"
+        );
         assert_no_credential_material(&detail);
     }
 
     /// The streaming route has no status line to change once the stream is
-    /// open, so its `error` event carries the same code, provider and
-    /// setting a missing key needs.
+    /// open, so its `error` event carries the code in front of the same
+    /// sentence the sync route's JSON `detail` shows without it. Neither
+    /// form is string-matched: the event renders the code structurally from
+    /// the typed failure.
     #[tokio::test]
     async fn chat_stream_with_an_unkeyed_provider_names_the_missing_key() {
         let _env = crate::test_env::ENV_LOCK.lock().await;
@@ -10909,22 +10945,24 @@ mod tests {
             .unwrap_or_else(|| panic!("an unkeyed provider must emit an error event: {events:?}"));
         let message = failure["message"].as_str().expect("error message");
         assert!(
-            message.contains("provider_key_missing"),
+            message.starts_with("provider_key_missing:"),
             "the stream must name the code: {message}"
         );
-        assert!(message.contains("openai"), "provider id missing: {message}");
-        assert!(
-            message.contains("OPENAI_API_KEY"),
-            "the setting to fill in is missing: {message}"
+        assert_eq!(
+            message,
+            "provider_key_missing: provider openai: API key not set; set OPENAI_API_KEY or store a key in config",
+            "the stream carries the code in front of the sentence"
         );
         assert_no_credential_material(message);
     }
 
     /// A missing key classified directly: this is the arm the sync and SSE
-    /// routes share, so the variant carries the code, the provider and the
-    /// setting rather than an untyped sentence.
+    /// routes share. The stored text is the sentence without the code: the
+    /// sync route's JSON `detail` shows it verbatim, and the streaming route
+    /// renders the code in front of it from this typed variant, so one typed
+    /// value produces both wire forms and neither is string-matched.
     #[test]
-    fn turn_failure_carries_a_missing_key_with_its_code() {
+    fn turn_failure_carries_a_missing_key_as_a_bare_sentence() {
         let error = crate::providers::create_provider("openai", None)
             .err()
             .expect("an unkeyed provider is refused at the factory");
@@ -10936,14 +10974,9 @@ mod tests {
             matches!(failure, TurnFailure::ProviderKeyMissing(_)),
             "a missing key is its own failure: {text}"
         );
-        assert!(
-            text.contains("provider_key_missing"),
-            "the text names the code: {text}"
-        );
-        assert!(text.contains("openai"), "provider id missing: {text}");
-        assert!(
-            text.contains("OPENAI_API_KEY"),
-            "the setting to fill in is missing: {text}"
+        assert_eq!(
+            text, "provider openai: API key not set; set OPENAI_API_KEY or store a key in config",
+            "the stored text is the bare sentence, the JSON detail form"
         );
     }
 
@@ -10991,6 +11024,10 @@ mod tests {
             assert_eq!(code, StatusCode::BAD_REQUEST, "{provider}: {body:?}");
             assert_eq!(body.error, "provider_key_missing", "{provider}: {body:?}");
             let detail = body.detail.expect("the answer names what to configure");
+            assert!(
+                !detail.starts_with("provider_key_missing:"),
+                "{provider}: the detail is the sentence, never the coded text: {detail}"
+            );
             assert!(
                 detail.contains(shown_provider),
                 "{provider}: provider missing from detail: {detail}"
@@ -11072,7 +11109,7 @@ mod tests {
                 });
             let message = failure["message"].as_str().expect("error message");
             assert!(
-                message.contains("provider_key_missing"),
+                message.starts_with("provider_key_missing:"),
                 "{provider}: the stream must name the code: {message}"
             );
             assert!(
