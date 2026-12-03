@@ -40,7 +40,7 @@ impl ProviderKeyMissing {
     /// What happened, without the code: the sentence an operator reads.
     pub(crate) fn sentence(&self) -> String {
         format!(
-            "provider {}: API key not set — set {} or store a key in config",
+            "provider {}: API key not set; set {} or store a key in config",
             self.provider, self.setting
         )
     }
@@ -73,11 +73,11 @@ mod tests {
 
         assert_eq!(
             error.to_string(),
-            "provider_key_missing: provider openai: API key not set — set OPENAI_API_KEY or store a key in config"
+            "provider_key_missing: provider openai: API key not set; set OPENAI_API_KEY or store a key in config"
         );
         assert_eq!(
             error.sentence(),
-            "provider openai: API key not set — set OPENAI_API_KEY or store a key in config"
+            "provider openai: API key not set; set OPENAI_API_KEY or store a key in config"
         );
     }
 
