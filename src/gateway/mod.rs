@@ -4041,6 +4041,56 @@ mod tests {
         }
     }
 
+    /// A default provider with no key must not stop the gateway from
+    /// building: the key is checked when a request is sent, so the console
+    /// stays reachable for the operator to add it. The first chat turn
+    /// answers 400 `provider_key_missing`, naming the environment variable.
+    #[tokio::test]
+    async fn the_router_builds_with_an_unkeyed_rig_default_provider_and_chat_answers_key_missing() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let mut config = crate::config::Config::default();
+        config.workspace_dir = workspace.path().to_path_buf();
+        config.default_provider = Some("openai".into());
+        config.default_model = Some("gpt-4o".into());
+        config.gateway.require_pairing = false;
+
+        let (_state, app) = super::build_gateway_router(config, None, None)
+            .expect("a router with an unkeyed rig default provider must build");
+
+        use tower::ServiceExt as _;
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/agent/chat")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"message":"hello"}"#))
+                    .expect("request builds"),
+            )
+            .await
+            .expect("router responds");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "a turn with no key is the caller's to fix, not a server fault"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body reads");
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(
+            body.contains("provider_key_missing"),
+            "the answer names the code: {body}"
+        );
+        assert!(
+            body.contains("OPENAI_API_KEY"),
+            "the answer names the environment variable: {body}"
+        );
+    }
+
     // ── One registry per process (plan 307) ─────────────────────────────────
 
     async fn metrics_body(app: &axum::Router) -> String {
@@ -4521,10 +4571,10 @@ mod tests {
         );
     }
 
-    /// A missing credential is NOT a config error: an environment variable, or
-    /// a key stored in the config later can supply it without the config file
-    /// changing, so the supervisor must retry instead of stopping the daemon
-    /// for good.
+    /// A missing credential does not stop startup at all: the key is checked
+    /// when a request is sent, so the gateway binds and serves with no key
+    /// anywhere, and the console stays reachable for the operator to add one.
+    /// The gateway then stops cleanly when the shutdown token is cancelled.
     ///
     /// The credential is withheld from every source: no `api_key`, no stored
     /// per-provider key, and the credential environment variables are scrubbed
@@ -4532,8 +4582,6 @@ mod tests {
     /// `ANTHROPIC_API_KEY` cannot supply it.
     #[tokio::test]
     async fn run_gateway_with_missing_anthropic_credential_is_not_fatal() {
-        use crate::daemon::{classify_gateway_failure, GatewayFailure};
-
         let _env_lock = crate::test_env::ENV_LOCK.lock().await;
         let _scrub = crate::test_env::CredentialEnvScrub::new();
 
@@ -4547,28 +4595,31 @@ mod tests {
         config.api_key = None;
         config.provider_api_keys.clear();
 
-        let err = super::run_gateway(
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        let gateway = tokio::spawn(super::run_gateway(
             "127.0.0.1",
             0,
             config,
-            tokio_util::sync::CancellationToken::new(),
+            shutdown.clone(),
+            Some(std::sync::Arc::clone(&ready)),
             None,
             None,
-            None,
-        )
-        .await
-        .expect_err("no credential is available anywhere");
+        ));
 
-        assert_eq!(
-            classify_gateway_failure(&err),
-            GatewayFailure::Transient,
-            "a missing key must keep the retry behaviour: {err:#}"
-        );
-        assert!(
-            !err.chain()
-                .any(|c| c.downcast_ref::<super::GatewayStartupFatal>().is_some()),
-            "no fatal marker may sit in the chain: {err:#}"
-        );
+        // The first successful bind fires `ready`: the gateway is serving
+        // with no credential anywhere. A startup refusal would never fire
+        // it and time out here.
+        tokio::time::timeout(std::time::Duration::from_secs(30), ready.notified())
+            .await
+            .expect("run_gateway must bind and fire ready within 30 s");
+
+        shutdown.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), gateway)
+            .await
+            .expect("run_gateway must return after the shutdown token is cancelled")
+            .expect("the gateway task must not panic");
+        result.expect("a shutdown on request is a clean exit");
     }
 
     /// A custom endpoint URL that cannot work follows from the config file

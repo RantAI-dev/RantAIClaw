@@ -77,10 +77,20 @@ use crate::tools::ToolSpec;
 /// an associated type for its model, so we enum-dispatch instead. Each
 /// variant is cheap to construct and `Clone` — the underlying
 /// `reqwest::Client` is `Arc`-wrapped internally.
+///
+/// `Missing` carries no client at all: the provider built without a key,
+/// and every request that reaches it fails with the typed missing-key
+/// error naming `setting` for the provider id `provider` (the id the
+/// operator typed, which for an `anthropic-custom:<url>` is the full
+/// endpoint, not `anthropic`).
 enum RigClient {
     Anthropic(anthropic::Client),
     OpenAi(openai::CompletionsClient),
     Gemini(gemini::Client),
+    Missing {
+        provider: String,
+        setting: &'static str,
+    },
 }
 
 /// `Provider` impl backed by `rig_core`.
@@ -128,48 +138,68 @@ impl RigProvider {
         api_key: Option<&str>,
         api_url: Option<&str>,
     ) -> Result<Self> {
+        Self::for_provider_with_url_and_id(canonical_name, canonical_name, api_key, api_url)
+    }
+
+    /// Same as [`Self::for_provider_with_url`], but the caller also names
+    /// the provider id the operator typed (`anthropic-custom:<url>`), used
+    /// when the request-time missing-key refusal has to name it instead of
+    /// the canonical name.
+    ///
+    /// A missing key is NOT a construction failure: with no key the provider
+    /// builds as a keyless arm that answers every request with the typed
+    /// missing-key error naming `setting`, the same error the builder used
+    /// to return from here. Every other construction failure (a bad base
+    /// URL, an unsupported name) stays at construction, because no key can
+    /// repair it.
+    pub fn for_provider_with_url_and_id(
+        canonical_name: &'static str,
+        provider_id: &str,
+        api_key: Option<&str>,
+        api_url: Option<&str>,
+    ) -> Result<Self> {
         let inner = match canonical_name {
-            "anthropic" => {
-                let key = api_key.ok_or_else(|| {
-                    anyhow::Error::new(super::provider_key_missing::ProviderKeyMissing::new(
-                        "anthropic",
-                        "ANTHROPIC_API_KEY",
-                    ))
-                })?;
-                let mut builder = anthropic::Client::builder().api_key(key);
-                if let Some(url) = api_url {
-                    builder = builder.base_url(url);
+            "anthropic" => match api_key {
+                Some(key) => {
+                    let mut builder = anthropic::Client::builder().api_key(key);
+                    if let Some(url) = api_url {
+                        builder = builder.base_url(url);
+                    }
+                    let client = builder.build().context("rig anthropic client build")?;
+                    RigClient::Anthropic(client)
                 }
-                let client = builder.build().context("rig anthropic client build")?;
-                RigClient::Anthropic(client)
-            }
-            "openai" => {
-                let key = api_key.ok_or_else(|| {
-                    anyhow::Error::new(super::provider_key_missing::ProviderKeyMissing::new(
-                        "openai",
-                        "OPENAI_API_KEY",
-                    ))
-                })?;
-                let mut builder = openai::CompletionsClient::builder().api_key(key);
-                if let Some(url) = api_url {
-                    builder = builder.base_url(url);
+                None => RigClient::Missing {
+                    provider: provider_id.to_string(),
+                    setting: "ANTHROPIC_API_KEY",
+                },
+            },
+            "openai" => match api_key {
+                Some(key) => {
+                    let mut builder = openai::CompletionsClient::builder().api_key(key);
+                    if let Some(url) = api_url {
+                        builder = builder.base_url(url);
+                    }
+                    let client = builder.build().context("rig openai client build")?;
+                    RigClient::OpenAi(client)
                 }
-                let client = builder.build().context("rig openai client build")?;
-                RigClient::OpenAi(client)
-            }
-            "gemini" => {
-                let key = api_key.ok_or_else(|| {
-                    anyhow::Error::new(super::provider_key_missing::ProviderKeyMissing::new(
-                        "gemini",
-                        "GEMINI_API_KEY",
-                    ))
-                })?;
-                let client = gemini::Client::builder()
-                    .api_key(key)
-                    .build()
-                    .context("rig gemini client build")?;
-                RigClient::Gemini(client)
-            }
+                None => RigClient::Missing {
+                    provider: provider_id.to_string(),
+                    setting: "OPENAI_API_KEY",
+                },
+            },
+            "gemini" => match api_key {
+                Some(key) => {
+                    let client = gemini::Client::builder()
+                        .api_key(key)
+                        .build()
+                        .context("rig gemini client build")?;
+                    RigClient::Gemini(client)
+                }
+                None => RigClient::Missing {
+                    provider: provider_id.to_string(),
+                    setting: "GEMINI_API_KEY",
+                },
+            },
             other => {
                 return Err(anyhow!(
                     "RigProvider doesn't support `{other}` yet — add the variant or use legacy"
@@ -180,6 +210,18 @@ impl RigProvider {
             inner,
             canonical_name,
         })
+    }
+
+    /// The refusal for a provider built without a key: every request
+    /// answers with the typed missing-key error, so the retry wrapper and
+    /// the gateway classify it by type, and nothing is sent upstream.
+    fn require_present_key(&self) -> Result<()> {
+        if let RigClient::Missing { provider, setting } = &self.inner {
+            return Err(anyhow::Error::new(
+                super::provider_key_missing::ProviderKeyMissing::new(provider, setting),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -591,6 +633,7 @@ impl Provider for RigProvider {
         model: &str,
         temperature: f64,
     ) -> Result<ChatResponse> {
+        self.require_present_key()?;
         let req = build_rig_request(request, model, temperature)?;
         match &self.inner {
             RigClient::Anthropic(c) => {
@@ -639,6 +682,11 @@ impl Provider for RigProvider {
                     tool_calls,
                 })
             }
+            // No client to dispatch to: `require_present_key` above has
+            // already refused this provider's request.
+            RigClient::Missing { .. } => {
+                unreachable!("a keyless provider is refused before dispatch")
+            }
         }
     }
 
@@ -649,6 +697,7 @@ impl Provider for RigProvider {
         temperature: f64,
         text_tx: mpsc::Sender<String>,
     ) -> Result<ChatResponse> {
+        self.require_present_key()?;
         let req = build_rig_request(request, model, temperature)?;
         match &self.inner {
             RigClient::Anthropic(c) => {
@@ -668,6 +717,11 @@ impl Provider for RigProvider {
             RigClient::Gemini(c) => {
                 stream_through_rig(c.completion_model(model), req, text_tx, self.canonical_name)
                     .await
+            }
+            // No client to dispatch to: `require_present_key` above has
+            // already refused this provider's request.
+            RigClient::Missing { .. } => {
+                unreachable!("a keyless provider is refused before dispatch")
             }
         }
     }
@@ -1518,12 +1572,34 @@ mod tests {
         assert!(err.to_string().contains("doesn't support"));
     }
 
-    #[test]
-    fn for_provider_requires_key() {
-        let err = RigProvider::for_provider("anthropic", None).unwrap_err();
-        assert!(
-            err.to_string().contains("API key required")
-                || err.to_string().contains("ANTHROPIC_API_KEY")
+    /// A keyless rig provider still constructs — the gateway must bind with
+    /// an unkeyed default provider — and the first request fails with the
+    /// typed missing-key error naming the environment variable, the same
+    /// type the factory used to return from the builder.
+    #[tokio::test]
+    async fn for_provider_defers_a_missing_key_to_the_first_request() {
+        let provider =
+            RigProvider::for_provider("anthropic", None).expect("a keyless provider must build");
+        let messages = vec![ChatMessage::user("hello")];
+        let err = provider
+            .chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                },
+                "claude-3-haiku-20240307",
+                0.0,
+            )
+            .await
+            .expect_err("a missing API key must fail the request");
+        assert_eq!(
+            crate::providers::provider_key_missing::provider_key_missing(&err)
+                .map(|e| e.sentence()),
+            Some(
+                "provider anthropic: API key not set; set ANTHROPIC_API_KEY or store a key in config"
+                    .to_string()
+            ),
+            "the refusal must be the typed missing-key error: {err:?}"
         );
     }
 

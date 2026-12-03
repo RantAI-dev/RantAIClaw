@@ -69,7 +69,10 @@ for one provider is not sent to another, apart from the generic `RANTAICLAW_API_
 
 With no credential in any source, the run refuses and names the string you typed and
 the variable to set, for example `anthropic-custom:<url>: no credential found — set
-ANTHROPIC_API_KEY or store a key in config`.
+ANTHROPIC_API_KEY or store a key in config`. The provider still builds, so the
+gateway binds and the daemon stays up; the refusal comes when a request is sent —
+the same shape a missing OpenAI key takes (`provider_key_missing` naming
+`OPENAI_API_KEY`).
 
 A Claude subscription setup token is refused, and never sent. The prefix is the whole
 rule: an Anthropic API key starts with `sk-ant-api` and a setup token with `sk-ant-oat`.

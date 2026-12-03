@@ -10961,11 +10961,25 @@ mod tests {
     /// sync route's JSON `detail` shows it verbatim, and the streaming route
     /// renders the code in front of it from this typed variant, so one typed
     /// value produces both wire forms and neither is string-matched.
-    #[test]
-    fn turn_failure_carries_a_missing_key_as_a_bare_sentence() {
-        let error = crate::providers::create_provider("openai", None)
-            .err()
-            .expect("an unkeyed provider is refused at the factory");
+    #[tokio::test]
+    async fn turn_failure_carries_a_missing_key_as_a_bare_sentence() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+
+        let provider = crate::providers::create_provider("openai", None)
+            .expect("a keyless provider is built; the request is refused instead");
+        let messages = [crate::providers::ChatMessage::user("hello")];
+        let error = provider
+            .chat(
+                crate::providers::ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                },
+                "gpt-4o",
+                0.0,
+            )
+            .await
+            .expect_err("an unkeyed provider is refused at request time");
 
         let failure = classify_turn_failure(&error);
         let text = failure.text();

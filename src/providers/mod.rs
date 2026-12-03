@@ -777,16 +777,6 @@ pub fn refused_credential(name: &str, config_key: Option<&str>) -> Option<&'stat
     setup_token_refusal(name, resolved.as_deref())
 }
 
-/// The refusal for an Anthropic-family name with no credential from any source.
-/// It names the provider string the operator typed and the variable that fixes
-/// it, so an `anthropic-custom:<url>` is not reported as `anthropic`.
-fn anthropic_missing_credential_error(name: &str) -> anyhow::Error {
-    anyhow::Error::new(provider_key_missing::ProviderKeyMissing::new(
-        name,
-        "ANTHROPIC_API_KEY",
-    ))
-}
-
 /// The provider that refuses every request, for an Anthropic-family credential
 /// that is a subscription setup-token.
 ///
@@ -898,13 +888,14 @@ fn create_provider_with_url_and_options(
         "anthropic" => {
             // A setup-token is refused when the request is sent, so the
             // gateway binds and the daemon stays up. A plain API key keeps the
-            // rig path (streaming + native tools).
+            // rig path (streaming + native tools). With no key at all the
+            // provider still builds as a keyless arm and the refusal comes
+            // when a request is sent, naming the environment variable.
             if let Some(provider) = anthropic_setup_token_provider(key) {
                 return Ok(provider);
             }
             Ok(Box::new(
-                rig_native::RigProvider::for_provider("anthropic", key)
-                    .map_err(|_| anthropic_missing_credential_error(name))?,
+                rig_native::RigProvider::for_provider("anthropic", key)?,
             ))
         }
         // A setup-token is refused here too, by the same helper the default
@@ -1121,9 +1112,15 @@ fn create_provider_with_url_and_options(
             if let Some(provider) = anthropic_setup_token_provider(key) {
                 return Ok(provider);
             }
+            // Same keyless build as `anthropic` above; the refusal names
+            // the endpoint the operator typed, not `anthropic`.
             Ok(Box::new(
-                rig_native::RigProvider::for_provider_with_url("anthropic", key, Some(&base_url))
-                    .map_err(|_| anthropic_missing_credential_error(name))?,
+                rig_native::RigProvider::for_provider_with_url_and_id(
+                    "anthropic",
+                    name,
+                    key,
+                    Some(&base_url),
+                )?,
             ))
         }
 
@@ -2092,6 +2089,175 @@ pub(crate) mod tests {
         .expect("a keyless Gemini provider must be built");
     }
 
+    /// A keyless OpenAI provider still builds: the key is checked when a
+    /// request is sent, so the gateway binds and the daemon stays up. The
+    /// first `chat` call fails with the typed missing-key error naming the
+    /// environment variable.
+    #[tokio::test]
+    async fn a_keyless_openai_provider_is_built_and_refuses_the_request() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+
+        let provider = create_provider("openai", None)
+            .expect("a keyless OpenAI provider must be built: the request is refused instead");
+
+        let messages = [ChatMessage::user("hello")];
+        let error = provider
+            .chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                },
+                "gpt-4o",
+                0.0,
+            )
+            .await
+            .expect_err("a missing API key must fail the request");
+        assert_eq!(
+            provider_key_missing::provider_key_missing(&error).map(|e| e.sentence()),
+            Some(
+                "provider openai: API key not set; set OPENAI_API_KEY or store a key in config"
+                    .to_string()
+            ),
+            "the refusal must reach the caller as the typed missing-key error: {error:?}"
+        );
+    }
+
+    /// The streaming entry point refuses the same way, before anything is
+    /// sent upstream.
+    #[tokio::test]
+    async fn a_keyless_openai_stream_refuses_the_request_without_a_key() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+
+        let provider =
+            create_provider("openai", None).expect("a keyless OpenAI provider must be built");
+        let messages = [ChatMessage::user("hello")];
+        let (text_tx, _text_rx) = tokio::sync::mpsc::channel(8);
+        let error = provider
+            .chat_stream(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                },
+                "gpt-4o",
+                0.0,
+                text_tx,
+            )
+            .await
+            .expect_err("a missing API key must fail the stream");
+        assert!(
+            provider_key_missing::provider_key_missing(&error).is_some(),
+            "the refusal must be the typed missing-key error: {error:?}"
+        );
+    }
+
+    /// A keyless Anthropic provider still builds: its first request fails
+    /// with the typed missing-key error naming `ANTHROPIC_API_KEY`, the same
+    /// sentence the factory used to return (as a build error) before it.
+    #[tokio::test]
+    async fn a_keyless_anthropic_provider_is_built_and_refuses_the_request() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+
+        let provider = create_provider("anthropic", None)
+            .expect("a keyless Anthropic provider must be built: the request is refused instead");
+
+        let messages = [ChatMessage::user("hello")];
+        let error = provider
+            .chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                },
+                "claude-3-haiku-20240307",
+                0.0,
+            )
+            .await
+            .expect_err("a missing API key must fail the request");
+        assert_eq!(
+            provider_key_missing::provider_key_missing(&error).map(|e| e.sentence()),
+            Some(
+                "provider anthropic: API key not set; set ANTHROPIC_API_KEY or store a key in config"
+                    .to_string()
+            ),
+            "the refusal must reach the caller as the typed missing-key error: {error:?}"
+        );
+    }
+
+    /// An `anthropic-custom:<url>` endpoint built without a key names the
+    /// string the operator typed, not `anthropic`, in the first-request
+    /// refusal — the same name the previous construction-time error gave.
+    #[tokio::test]
+    async fn a_keyless_anthropic_custom_provider_names_the_typed_endpoint() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+
+        let provider = create_provider("anthropic-custom:https://example.com", None)
+            .expect("a keyless anthropic-custom provider must be built");
+
+        let messages = [ChatMessage::user("hello")];
+        let error = provider
+            .chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                },
+                "claude-3-haiku-20240307",
+                0.0,
+            )
+            .await
+            .expect_err("a missing API key must fail the request");
+        assert_eq!(
+            provider_key_missing::provider_key_missing(&error).map(|e| e.sentence()),
+            Some(
+                "provider anthropic-custom:https://example.com: API key not set; set ANTHROPIC_API_KEY or store a key in config"
+                    .to_string()
+            ),
+            "the refusal names the typed endpoint: {error:?}"
+        );
+    }
+
+    /// The same through the routed factory the gateway builds its provider
+    /// with.
+    #[tokio::test]
+    async fn the_routed_factory_builds_a_keyless_openai_provider() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+
+        let reliability = crate::config::ReliabilityConfig {
+            provider_retries: 0,
+            ..Default::default()
+        };
+        create_routed_provider_with_options(
+            "openai",
+            None,
+            None,
+            &reliability,
+            &[],
+            "gpt-4o",
+            &|_: &str| -> Option<String> { None },
+            &ProviderRuntimeOptions::default(),
+        )
+        .expect("a keyless OpenAI provider must be built");
+    }
+
+    /// Control: a provider name the factory does not know still fails at
+    /// construction. Quoting it as a config error changes no behaviour the
+    /// keyless build depends on.
+    #[test]
+    fn an_unknown_provider_still_fails_at_construction() {
+        let error = create_provider("not-a-provider", None)
+            .err()
+            .expect("an unknown provider must still fail at construction");
+        assert!(
+            error
+                .chain()
+                .any(|cause| cause.downcast_ref::<ProviderConfigError>().is_some()),
+            "the failure stays a configuration error: {error:?}"
+        );
+    }
+
     /// A setup-token is refused for the anthropic family, and the refusal
     /// names the API key that replaces it. The value itself never appears in
     /// the sentence, and a provider outside the family is not touched.
@@ -2555,14 +2721,15 @@ pub(crate) mod tests {
 
     #[test]
     fn factory_anthropic_custom_no_key() {
-        // Fail-fast: a custom Anthropic endpoint needs an API key; the rig
-        // reroute rejects a missing key at construction rather than deferring.
+        // A missing key is no longer a construction failure: the provider
+        // builds and the refusal comes when a request is sent (see
+        // `a_keyless_anthropic_custom_provider_names_the_typed_endpoint`).
         // Holds the crate env lock and scrubs the credential env, so a sibling
         // test's ANTHROPIC_API_KEY cannot supply the key this test withholds.
         let _env_lock = env_lock();
         let _clear = crate::test_env::CredentialEnvScrub::new();
         let p = create_provider("anthropic-custom:https://api.example.com", None);
-        assert!(p.is_err());
+        assert!(p.is_ok());
     }
 
     #[test]
@@ -3660,10 +3827,14 @@ pub(crate) mod tests {
         );
     }
 
-    /// `has_usable_credential` and the constructor answer the same for each
-    /// case: a missing key is refused by both, a present one is usable by both.
+    /// `has_usable_credential` answers the same for each case: a missing
+    /// key is unusable, a present one is usable. The constructor is no
+    /// longer the oracle for that answer — every provider builds with no
+    /// key, and a keyless build refuses its first request instead — so a
+    /// caller that needs the credential question must ask here, not at
+    /// construction.
     #[tokio::test]
-    async fn has_usable_credential_agrees_with_the_constructor() {
+    async fn has_usable_credential_answers_the_credential_question() {
         let _env_lock = crate::test_env::ENV_LOCK.lock().await;
         let _scrub = crate::test_env::CredentialEnvScrub::new();
         let endpoint = fake_anthropic_endpoint().await;
@@ -3712,15 +3883,17 @@ pub(crate) mod tests {
                 create_provider_with_options(name, config_key, &ProviderRuntimeOptions::default())
                     .is_ok();
             assert_eq!(usable, expected, "has_usable_credential({name})");
-            assert_eq!(
-                constructed, usable,
-                "the constructor and has_usable_credential disagree for {name}"
+            assert!(
+                constructed,
+                "a missing key must not stop construction for {name}"
             );
         }
     }
 
     /// 55 and 52 refusal: with no credential from any source, the message
-    /// names the provider as typed and the variable that fixes it.
+    /// names the provider as typed and the variable that fixes it. The
+    /// refusal is answered by the first request now, not at construction,
+    /// but names the same provider string and variable.
     #[tokio::test]
     async fn anthropic_refusal_names_the_typed_provider_and_env_var() {
         let _env_lock = crate::test_env::ENV_LOCK.lock().await;
@@ -3728,19 +3901,35 @@ pub(crate) mod tests {
         let options = ProviderRuntimeOptions::default();
 
         let custom = "anthropic-custom:http://127.0.0.1:18432";
-        let custom_err = create_provider_with_options(custom, None, &options)
-            .err()
-            .expect("no credential is refused")
+        let custom_err = refuse_first_chat(create_provider_with_options(custom, None, &options))
+            .await
             .to_string();
         assert!(custom_err.contains(custom), "{custom_err}");
         assert!(custom_err.contains("ANTHROPIC_API_KEY"), "{custom_err}");
 
-        let plain_err = create_provider_with_options("anthropic", None, &options)
-            .err()
-            .expect("no credential is refused")
-            .to_string();
+        let plain_err =
+            refuse_first_chat(create_provider_with_options("anthropic", None, &options))
+                .await
+                .to_string();
         assert!(plain_err.contains("anthropic"), "{plain_err}");
         assert!(plain_err.contains("ANTHROPIC_API_KEY"), "{plain_err}");
+    }
+
+    /// The first-request refusal a keyless factory-built provider answers.
+    async fn refuse_first_chat(built: anyhow::Result<Box<dyn Provider>>) -> anyhow::Error {
+        let provider = built.expect("a keyless provider must build");
+        let messages = [ChatMessage::user("hello")];
+        provider
+            .chat(
+                ChatRequest {
+                    messages: &messages,
+                    tools: None,
+                },
+                "claude-3-haiku-20240307",
+                0.0,
+            )
+            .await
+            .expect_err("a missing API key must fail the request")
     }
 
     // ── The kept API-key paths send the configured key ────

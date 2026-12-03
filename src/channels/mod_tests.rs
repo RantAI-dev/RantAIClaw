@@ -3577,8 +3577,26 @@ fn write_broken_provider_config(
     temperature: f64,
     autonomous_tools: bool,
 ) {
+    write_provider_config(
+        config_path,
+        "openai",
+        owners,
+        guest_tools,
+        temperature,
+        autonomous_tools,
+    );
+}
+
+fn write_provider_config(
+    config_path: &std::path::Path,
+    provider: &str,
+    owners: Vec<String>,
+    guest_tools: Vec<String>,
+    temperature: f64,
+    autonomous_tools: bool,
+) {
     let mut config = crate::config::Config::default();
-    config.default_provider = Some("openai".to_string());
+    config.default_provider = Some(provider.to_string());
     config.api_key = None;
     config.default_temperature = temperature;
     config.channels_config.approval_owners = owners;
@@ -3693,6 +3711,10 @@ async fn guest_gate_applies_when_the_provider_fails_to_build() {
 /// Regression guard for the inversion itself. `temperature` is not on the
 /// exclusion list, so it must survive a provider-build failure. Under the old
 /// include-list shape it did not — and neither would any field added later.
+///
+/// A missing key no longer makes the provider build fail (a keyless provider
+/// builds and fails at request time), so the build-failure premise is an
+/// unknown provider name, which still fails at construction.
 #[tokio::test]
 async fn a_non_excluded_defaults_field_is_applied_when_the_provider_fails() {
     // The shared resource: the process environment.
@@ -3704,13 +3726,27 @@ async fn a_non_excluded_defaults_field_is_applied_when_the_provider_fails() {
     let channel = Arc::new(TelegramRecordingChannel::default());
     let ctx = allowlist_test_ctx(temp.path(), Arc::clone(&channel));
 
-    write_broken_provider_config(&config_path, Vec::new(), Vec::new(), 0.25, false);
+    write_provider_config(
+        &config_path,
+        "not-a-provider",
+        Vec::new(),
+        Vec::new(),
+        0.25,
+        false,
+    );
     routing::maybe_apply_runtime_config_update(&ctx)
         .await
         .expect("apply despite provider build failure");
 
     std::thread::sleep(std::time::Duration::from_millis(10));
-    write_broken_provider_config(&config_path, Vec::new(), Vec::new(), 0.75, false);
+    write_provider_config(
+        &config_path,
+        "not-a-provider",
+        Vec::new(),
+        Vec::new(),
+        0.75,
+        false,
+    );
     routing::maybe_apply_runtime_config_update(&ctx)
         .await
         .expect("reload despite provider build failure");
