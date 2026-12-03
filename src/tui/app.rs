@@ -9505,6 +9505,25 @@ pub(crate) fn check_model_buildable(config: &crate::config::Config) -> anyhow::R
         .filter(|m| !m.is_empty())
         .ok_or_else(|| anyhow::anyhow!("no model is set"))?;
     let provider_credential = config.resolve_key_for_provider(provider_name);
+    // The rig-family providers build without a key — the missing key is
+    // refused when a request is sent — so construction success no longer
+    // proves the agent can run. A switch onto one of them with no usable
+    // credential is refused with the variable that fixes it instead of
+    // being saved into a config whose first turn always fails.
+    if (matches!(provider_name, "openai" | "anthropic")
+        || provider_name.starts_with("anthropic-custom:"))
+        && !crate::providers::has_usable_credential(provider_name, provider_credential.as_deref())
+    {
+        let setting = if provider_name == "openai" {
+            "OPENAI_API_KEY"
+        } else {
+            "ANTHROPIC_API_KEY"
+        };
+        let sentence =
+            crate::providers::provider_key_missing::ProviderKeyMissing::new(provider_name, setting)
+                .sentence();
+        anyhow::bail!("{provider_name} cannot run this model: {sentence}");
+    }
     crate::providers::create_routed_provider(
         provider_name,
         provider_credential.as_deref(),
@@ -10885,6 +10904,37 @@ mod tests {
         let mut c = crate::config::Config::default();
         c.api_key = Some("   ".into());
         assert_eq!(provider_key_status(&c), Some(false));
+    }
+
+    /// A rig provider now builds without a key, so construction success
+    /// cannot stand in for "has a usable credential" any more. A model
+    /// switch to an unkeyed one is refused with the variable that fixes
+    /// it — the config is not saved with a turn that always fails.
+    #[tokio::test]
+    async fn a_model_switch_to_an_unkeyed_rig_provider_is_refused_with_the_fix_named() {
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let mut c = crate::config::Config::default();
+        c.default_provider = Some("openai".into());
+        c.default_model = Some("gpt-4o".into());
+        c.api_key = None;
+
+        let error = check_model_buildable(&c).expect_err("the switch must be refused");
+        let message = error.to_string();
+        assert!(message.contains("OPENAI_API_KEY"), "{message}");
+        assert!(message.contains("openai"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_model_switch_to_a_keyed_rig_provider_is_accepted() {
+        let _env_guard = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let mut c = crate::config::Config::default();
+        c.default_provider = Some("openai".into());
+        c.default_model = Some("gpt-4o".into());
+        c.api_key = Some("sk-test-key".into());
+
+        check_model_buildable(&c).expect("a keyed provider must build");
     }
 
     #[test]

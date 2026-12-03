@@ -369,31 +369,40 @@ impl TuiProvisioner for ProviderProvisioner {
                     // oracle boot uses — including the per-provider env-var
                     // fallback (OPENAI_API_KEY etc.) — so what passes here is
                     // exactly what will start later. Keyless-capable flows
-                    // (ollama, exported env key) sail through, and so does
-                    // Gemini: its key is read when a request is sent,
-                    // so the build succeeds with no key yet. A provider that
-                    // cannot build without a key
-                    // (openai/anthropic route through rig and fail at
-                    // construction) must not be saved silently: that config
-                    // used to abort every later launch — including
-                    // `rantaiclaw setup`, the repair path — before the TUI
-                    // existed.
+                    // (ollama, exported env key) sail through, and so do the
+                    // providers whose key is read when a request is sent
+                    // (gemini, openai, anthropic): the build succeeds with no
+                    // key yet. A provider that cannot build without a key
+                    // must not be saved silently: that config used to abort
+                    // every later launch — including `rantaiclaw setup`,
+                    // the repair path — before the TUI existed.
                     if crate::providers::create_provider(provider_name, None).is_ok() {
-                        // A keyless Gemini builds, so the check above cannot
-                        // tell a working key from none. Ask for the
-                        // credential itself: the config key or the env key.
-                        if matches!(provider_name, "gemini" | "google" | "google-gemini")
+                        // A keyless build here cannot tell a working key
+                        // from none. Ask for the credential itself: the
+                        // config key or the env key. Without one, warn
+                        // naming the variable that fixes it — saving stays
+                        // allowed, because a key needs no restart.
+                        if (matches!(
+                            provider_name,
+                            "gemini" | "google" | "google-gemini" | "openai" | "anthropic"
+                        ) || provider_name.starts_with("anthropic-custom:"))
                             && !crate::providers::has_usable_credential(provider_name, None)
                         {
+                            let setting = match provider_name {
+                                "gemini" | "google" | "google-gemini" => "GEMINI_API_KEY",
+                                "openai" => "OPENAI_API_KEY",
+                                _ => "ANTHROPIC_API_KEY",
+                            };
                             send(
                                 &events,
                                 ProvisionEvent::Message {
                                     severity: Severity::Warn,
-                                    text: "The `gemini` provider has no API key yet. \
-                                           The agent will start, but every turn fails until you \
-                                           set GEMINI_API_KEY. \
-                                           No restart is needed after that."
-                                        .into(),
+                                    text: format!(
+                                        "The `{provider_name}` provider has no API key yet. \
+                                         The agent will start, but every turn fails until you \
+                                         set {setting}. \
+                                         No restart is needed after that."
+                                    ),
                                 },
                             )
                             .await?;
@@ -782,15 +791,15 @@ mod tests {
             .unwrap_or_else(|| panic!("{id} missing from tier 0 of the shared table"))
     }
 
-    /// The lockout producer. An empty key for a provider that cannot
-    /// construct without one (`openai` routes through rig, which fails at
-    /// construction) used to be saved silently — and every later launch,
-    /// including `rantaiclaw setup`, then died with
-    /// "openai: OPENAI_API_KEY required" before any UI existed.
+    /// An empty key for a rig provider saves with one warning, exactly
+    /// like Gemini: the provider builds without a key and checks it when
+    /// a request is sent, so no restart is needed once the key is set.
+    /// Silently saving it with no warning would leave a config whose
+    /// every turn fails with nothing pointing at the fix.
     #[tokio::test]
-    async fn empty_key_for_key_required_provider_prompts_and_aborts() {
+    async fn openai_with_no_key_saves_with_one_warning() {
         let _env = crate::test_env::ENV_LOCK.lock().await;
-        let _key = VarGuard::unset("OPENAI_API_KEY");
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
 
         let tmp = tempfile::tempdir().expect("temp dir");
         let profile = scratch_profile(tmp.path());
@@ -804,36 +813,29 @@ mod tests {
                 Answer::Pick(PICK_TIER_RECOMMENDED),
                 Answer::Pick(pick_provider("openai")),
                 Answer::Text(""),
-                Answer::Pick(1), // Abort setup
+                Answer::Pick(0), // default model
             ],
         )
         .await;
 
-        assert!(
-            t.aborted(),
-            "an empty key for openai must abort, got {:?}",
-            t.outcome
-        );
-        assert!(
-            t.events.iter().any(|e| matches!(
-                e,
-                super::ProvisionEvent::Choose { id, .. } if id == "empty_key_retry"
-            )),
-            "the operator must be offered the re-enter/abort choice"
-        );
-        assert_eq!(
-            config.default_provider.as_deref(),
-            Some("openrouter"),
-            "an aborted provisioner must not overwrite default_provider"
-        );
+        assert!(t.configured(), "saving stays allowed, got {:?}", t.outcome);
+        assert_eq!(config.default_provider.as_deref(), Some("openai"));
         assert!(config.api_key.is_none(), "no key must be written");
+        let warnings = warnings(&t);
+        assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
+        assert!(warnings[0].contains("every turn fails"));
+        assert!(warnings[0].contains("`openai`"));
+        assert!(warnings[0].contains("OPENAI_API_KEY"));
+        assert!(warnings[0].contains("No restart"));
     }
 
-    /// "Re-enter the API key" loops back to the prompt instead of aborting.
+    /// With an exported `OPENAI_API_KEY` an empty prompt answer asks for
+    /// no extra keystroke: the usable credential is already there.
     #[tokio::test]
-    async fn empty_key_reenter_choice_prompts_again() {
+    async fn openai_with_an_exported_key_saves_without_a_warning() {
         let _env = crate::test_env::ENV_LOCK.lock().await;
-        let _key = VarGuard::unset("OPENAI_API_KEY");
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+        let _key = VarGuard::set("OPENAI_API_KEY", "sk-example-key");
 
         let tmp = tempfile::tempdir().expect("temp dir");
         let profile = scratch_profile(tmp.path());
@@ -847,16 +849,43 @@ mod tests {
                 Answer::Pick(PICK_TIER_RECOMMENDED),
                 Answer::Pick(pick_provider("openai")),
                 Answer::Text(""),
-                Answer::Pick(0), // Re-enter the API key
-                Answer::Text(""),
-                Answer::Pick(1), // Abort setup
+                Answer::Pick(0), // default model
             ],
         )
         .await;
 
-        let key_prompts = t.prompts().iter().filter(|l| l.contains("API key")).count();
-        assert_eq!(key_prompts, 2, "re-enter must re-open the key prompt");
-        assert!(t.aborted(), "second abort must still abort");
+        assert!(t.configured(), "got {:?}", t.outcome);
+        assert!(warnings(&t).is_empty(), "got {:?}", warnings(&t));
+    }
+
+    /// `anthropic` behaves the same way, and names its own variable.
+    #[tokio::test]
+    async fn anthropic_with_no_key_saves_with_one_warning() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        let _scrub = crate::test_env::CredentialEnvScrub::new();
+
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let profile = scratch_profile(tmp.path());
+        let mut config = Config::default();
+
+        let t = drive(
+            &ProviderProvisioner::new(),
+            &mut config,
+            &profile,
+            vec![
+                Answer::Pick(PICK_TIER_RECOMMENDED),
+                Answer::Pick(pick_provider("anthropic")),
+                Answer::Text(""),
+                Answer::Pick(0), // default model
+            ],
+        )
+        .await;
+
+        assert!(t.configured(), "saving stays allowed, got {:?}", t.outcome);
+        assert_eq!(config.default_provider.as_deref(), Some("anthropic"));
+        let warnings = warnings(&t);
+        assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
+        assert!(warnings[0].contains("ANTHROPIC_API_KEY"));
     }
 
     /// Every `Warn` message the run sent, in order.
