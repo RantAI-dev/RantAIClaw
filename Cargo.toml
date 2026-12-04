@@ -195,7 +195,7 @@ pdf-extract = { version = "0.12", optional = true }
 # Plan 367: enable the `svg` feature so the gateway can render the pairing QR
 # as an inline SVG that the console shows as `<img src="data:...">`. No new
 # crate; `svg` is an in-codec feature flag.
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 
 # WhatsApp Web client (wa-rs) — optional, enable with --features whatsapp-web
 # Uses wa-rs for Bot and Client, wa-rs-core for storage traits, custom rusqlite backend avoids Diesel conflict.
